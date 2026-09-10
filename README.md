@@ -10,6 +10,8 @@ one was doing what.
 windows without losing anything, merges forks back, and treats the agent
 conversations as assets that live in the repo next to the code they produced.
 
+![forkcode: fork a tangent into a worktree, resume it with `forkcode here`, merge it back](docs/forkcode.gif)
+
 Three Claude Code skills and one dependency-free Python script:
 
 | skill | what it does |
@@ -68,18 +70,23 @@ forkcode config set agent codex
 
 ### What `forkcode here` shows
 
+Real output from this repository, which was itself forked out of a session in
+`~/dev/skills` with `/forkcode`:
+
 ```text
-here: /Users/jon/dev/recos
+here: ~/dev/forkcode-skill
 
-STATE.md says:
-  1. Wire the ranking endpoint into the UI
-  2. Decide whether to keep the Redis cache
+FORK.md: forkcode-skill — fork, close and merge Claude Code work without losing the conversation
+  1. Run `./install.sh --hook` if not already done, open a new Claude session somewhere with
+     history and confirm the `<forkcode-here>` block appears in context.
+  2. Dogfood `/closecode` on a real window and `/mergecode` on a worktree fork; fix what
+     is awkward.
+  3. Ship-polish: README example output from a real run, a short GIF of `/forkcode`, then
+     a LinkedIn post.
 
-recent sessions here (5 shown, newest first):
-  2026-09-10 12:41  claude  add a /recommend endpoint that ranks by recency
-                        claude --resume 8f2c1a0e-...
-  2026-09-09 03:07  codex   write tests for the ranker
-                        codex resume 01a07df1-...
+recent sessions here (1 shown, newest first):
+  2026-09-10 13:03  claude Read FORK.md in this directory. It is the handoff from the session that forked … (this session)
+                      claude --resume 115fd686-5f39-4844-ba5e-b3668a3391fa
 ```
 
 With the hook installed this lands in Claude's context at the start of every

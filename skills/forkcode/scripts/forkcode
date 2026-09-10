@@ -764,8 +764,8 @@ def cmd_create(args: argparse.Namespace) -> None:
 
     dest_root = target / "skill" if layout == "skill" else target
     print(f"fork:     {args.name}")
-    print(f"from:     {origin_root}")
-    print(f"to:       {target}  (layout: {layout}{', branch ' + branch if branch else ''})")
+    print(f"from:     {tilde(str(origin_root))}")
+    print(f"to:       {tilde(str(target))}  (layout: {layout}{', branch ' + branch if branch else ''})")
     if layout != "worktree":
         print(f"github:   {org + '/' + args.name if visibility != 'none' else '(local only)'}  [{visibility}]")
     print(f"files:    {len(files)} to {mode}")
@@ -867,7 +867,7 @@ def cmd_create(args: argparse.Namespace) -> None:
         print(f"launch:   {result}")
         if agent == "kimi" and result != "printed":
             print("          kimi has no opening-prompt flag — tell it: 'read FORK.md and continue from Next steps'")
-    print(f"\ndone. FORK.md is in {target}")
+    print(f"\ndone. FORK.md is in {tilde(str(target))}")
 
 
 def cmd_sessions(args: argparse.Namespace) -> None:
@@ -919,7 +919,7 @@ def cmd_close(args: argparse.Namespace) -> None:
     state_text = _read_doc(args.state, args.state_stdin, "state") if (args.state or args.state_stdin) else ""
     cur = current_claude_session(cwd, cfg)
 
-    print(f"close:    {root or cwd}")
+    print(f"close:    {tilde(str(root or cwd))}")
     print(f"session:  {cur['id'][:8] + ' — ' + cur['title'] if cur else '(no Claude transcript found for this directory)'}")
     if dry:
         print("[dry-run] nothing done")
@@ -1094,7 +1094,7 @@ def cmd_merge(args: argparse.Namespace) -> None:
     branch = _is_worktree_of(src, root)
 
     if branch:
-        print(f"merge:    worktree {src} (branch {branch}) into {root}")
+        print(f"merge:    worktree {tilde(str(src))} (branch {branch}) into {tilde(str(root))}")
         if dry:
             print("[dry-run] would: git merge --no-ff (taking the fork's version of the paths it took with it), "
                   f"file the fork's FORK.md/STATE.md under {SESSIONS_DIRNAME}/forks/, git worktree remove, git branch -d")
@@ -1115,7 +1115,7 @@ def cmd_merge(args: argparse.Namespace) -> None:
     dest_rel = args.dest or name
     dest = root / dest_rel
     src_git = git_root(src)
-    print(f"merge:    {src} -> {dest}")
+    print(f"merge:    {tilde(str(src))} -> {tilde(str(dest))}")
     if dest.exists():
         die(f"{dest} already exists — pass --dest to choose another location")
     if dry:
@@ -1161,7 +1161,7 @@ def cmd_merge(args: argparse.Namespace) -> None:
             p = run(["gh", "repo", "archive", m.group(1), "-y"], check=False)
             print(f"github:   {'archived ' + m.group(1) if p.returncode == 0 else 'archive failed: ' + p.stderr.strip()[:120]}")
     log_event("merge", origin=str(root), src=str(src), dest=str(dest), subtree=used_subtree)
-    print(f"\ndone. {src} is untouched; delete it when you are happy with the merge.")
+    print(f"\ndone. {tilde(str(src))} is untouched; delete it when you are happy with the merge.")
 
 
 def cmd_list(args: argparse.Namespace) -> None:
@@ -1222,7 +1222,7 @@ def _section(text: str, heading: str, max_lines: int = 12) -> str:
     out: list[str] = []
     grab = False
     for line in lines:
-        if line.startswith("#"):
+        if line.startswith("#") or (grab and line.strip() == "---"):   # next heading or a rule ends it
             if grab:
                 break
             grab = heading.lower() in line.lower()
@@ -1251,7 +1251,7 @@ def cmd_here(args: argparse.Namespace) -> None:
         lines.append(f"<forkcode-here dir=\"{root}\">")
         lines.append("Previous work in this directory (from `forkcode here`). Offer to resume if the user's first message is vague.")
     else:
-        lines.append(f"here: {root}")
+        lines.append(f"here: {tilde(str(root))}")
     if state:
         head = _section(state, "next", 8) or "\n".join(l for l in state.splitlines()[:12] if l.strip())
         lines.append("\nSTATE.md says:\n" + "\n".join("  " + l for l in head.splitlines()))
