@@ -133,13 +133,19 @@ def test_create_skill_layout_symlinks(origin, spec, env, tmp_path):
 
 
 def test_create_worktree(origin, spec, env, tmp_path):
-    out = fk(["create", "--name", "feature", "--spec", str(spec), "--file", "notes.md", "--worktree", "--no-launch"],
-             cwd=origin, env=env).stdout
+    (origin / "tangent" / "thing.py").write_text("print('tangent, uncommitted edit')\n")
+    out = fk(["create", "--name", "feature", "--spec", str(spec), "--file", "notes.md", "--file", "tangent",
+              "--worktree", "--no-launch"], cwd=origin, env=env).stdout
     wt = origin.parent / "origin--feature"
     assert wt.exists() and (wt / "FORK.md").exists() and (wt / "notes.md").exists()
-    assert not (origin / "notes.md").exists()
+    assert not (origin / "notes.md").exists() and not (origin / "tangent").exists()
+    # tracked dir already checked out in the worktree: replaced, not nested, and the working copy wins
+    assert not (wt / "tangent" / "tangent").exists()
+    assert "uncommitted edit" in (wt / "tangent" / "thing.py").read_text()
+    assert git(wt, "status", "--porcelain") == ""
     assert git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "feat/feature"
     assert "feat/feature" in git(origin, "worktree", "list")
+    assert git(origin, "log", "-1", "--format=%s") == "chore: fork feature out to branch feat/feature"
     assert not (wt / "LICENSE").exists()          # same repo: no scaffolding
     assert "branch feat/feature" in out
 
@@ -234,17 +240,49 @@ def test_close_outside_git_only_reports(env, tmp_path):
 # ------------------------------------------------------------------ merge ---
 
 def test_merge_worktree(origin, spec, env, tmp_path):
-    fk(["create", "--name", "feature", "--spec", str(spec), "--file", "notes.md", "--worktree", "--no-launch"],
-       cwd=origin, env=env)
+    (origin / "STATE.md").write_text("# origin state\n")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-q", "-m", "docs: state")
+    fk(["create", "--name", "feature", "--spec", str(spec), "--file", "notes.md", "--file", "tangent",
+        "--worktree", "--no-launch"], cwd=origin, env=env)
     wt = origin.parent / "origin--feature"
     (wt / "feature.py").write_text("x = 1\n")
+    (wt / "tangent" / "thing.py").write_text("print('edited in the fork')\n")   # deleted on main, edited here
     git(wt, "add", "-A")
     git(wt, "commit", "-q", "-m", "feat: feature")
+    state = tmp_path / "fork-state.md"
+    state.write_text("# feature state\n")
+    fk(["close", "--state", str(state), "--keep-open", "--no-push"], cwd=wt, env=env)
+    (origin / "main.py").write_text("print('origin moved on')\n")
+    git(origin, "commit", "-q", "-am", "feat: origin work")
     out = fk(["merge", "--from", str(wt)], cwd=origin, env=env).stdout
-    assert "merged feat/feature" in out
+    assert "merged feat/feature" in out and "filed under .sessions/forks/feature/" in out
     assert (origin / "feature.py").exists() and (origin / "notes.md").exists()
+    assert "edited in the fork" in (origin / "tangent" / "thing.py").read_text()
+    assert (origin / "notes.md").read_text() == "# tangent notes\n"                  # taken, untouched, still back
+    assert (origin / "STATE.md").read_text() == "# origin state\n"                 # origin keeps its notes
+    assert not (origin / "FORK.md").exists()                                       # fork's notes moved, not dropped in root
+    assert "feature state" in (origin / ".sessions" / "forks" / "feature" / "STATE.md").read_text()
+    assert "Provenance" in (origin / ".sessions" / "forks" / "feature" / "FORK.md").read_text()
+    assert "merged worktree fork feature" in (origin / ".sessions" / "INDEX.md").read_text()
+    assert git(origin, "status", "--porcelain") == ""
+    assert git(origin, "log", "-1", "--format=%s") == "feat: merge feat/feature back"
     assert not wt.exists()
     assert "feat/feature" not in git(origin, "branch")
+
+
+def test_merge_worktree_real_conflict_aborts_cleanly(origin, spec, env, tmp_path):
+    fk(["create", "--name", "clash", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--clash"
+    (wt / "main.py").write_text("print('fork version')\n")
+    git(wt, "commit", "-q", "-am", "feat: fork edits main.py")
+    (origin / "main.py").write_text("print('origin version')\n")
+    git(origin, "commit", "-q", "-am", "feat: origin edits main.py")
+    p = fk(["merge", "--from", str(wt)], cwd=origin, env=env, check=False)
+    assert p.returncode == 1 and "merge conflict in main.py" in p.stderr
+    assert git(origin, "status", "--porcelain", "--untracked-files=no") == ""       # merge aborted, tree clean
+    assert "origin version" in (origin / "main.py").read_text()
+    assert wt.exists()                                                             # nothing removed
 
 
 def test_merge_repo_fork_with_history_and_sessions(origin, spec, env, tmp_path):

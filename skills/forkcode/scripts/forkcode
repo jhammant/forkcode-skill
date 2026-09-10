@@ -204,6 +204,12 @@ def as_str(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def tilde(path: str) -> str:
+    """Home-relative form of a path for display."""
+    home = str(Path.home())
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
 def short(s: str, n: int = 80) -> str:
     s = " ".join(s.split())
     return s if len(s) <= n else s[: n - 1] + "…"
@@ -685,14 +691,21 @@ def _read_doc(path_arg: str | None, stdin_flag: bool, what: str) -> str:
 
 
 def _move_or_copy(src: Path, dest: Path, mode: str) -> None:
+    """Move (or copy) src to dest. A worktree checkout already contains the tracked
+    version of dest; replace it with the origin's working copy rather than nesting
+    src inside it (shutil.move would otherwise produce dest/src.name)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_dir() and not dest.is_symlink():
+        shutil.rmtree(dest)
+    elif dest.exists() or dest.is_symlink():
+        dest.unlink()
     if mode == "copy":
         (shutil.copytree if src.is_dir() else shutil.copy2)(src, dest)
     else:
         shutil.move(str(src), str(dest))
 
 
-def _commit_origin_removal(origin_root: Path, moved: list[str], name: str) -> int:
+def _commit_origin_removal(origin_root: Path, moved: list[str], name: str, where: str = "its own repo") -> int:
     """Stage deletions of tracked paths that were moved out of origin, commit only those."""
     # `git add` refuses pathspecs that match nothing (the untracked ones are gone), so stage
     # deletions with rm --cached, then commit exactly the paths that ended up staged.
@@ -701,7 +714,7 @@ def _commit_origin_removal(origin_root: Path, moved: list[str], name: str) -> in
     staged = [p for p in staged if any(p == m or p.startswith(m.rstrip("/") + "/") for m in moved)]
     if not staged:
         return 0
-    run(["git", "commit", "-q", "-m", f"chore: fork {name} out to its own repo", "--"] + staged, cwd=origin_root)
+    run(["git", "commit", "-q", "-m", f"chore: fork {name} out to {where}", "--"] + staged, cwd=origin_root)
     return len(staged)
 
 
@@ -789,7 +802,7 @@ def cmd_create(args: argparse.Namespace) -> None:
             _move_or_copy(src, dest_root / rel, mode)
         moved.append(str(rel))
     if mode == "move" and origin_git and moved:
-        n = _commit_origin_removal(origin_root, moved, args.name)
+        n = _commit_origin_removal(origin_root, moved, args.name, f"branch {branch}" if branch else "its own repo")
         if n:
             print(f"origin:   committed removal of {n} tracked path(s)")
 
@@ -977,6 +990,96 @@ def _is_worktree_of(candidate: Path, root: Path) -> str:
     return ""
 
 
+FORK_NOTES = ("FORK.md", "STATE.md")
+
+
+def _git_has_path(root: Path, rev: str, path: str) -> bool:
+    return run(["git", "cat-file", "-e", f"{rev}:{path}"], cwd=root, check=False).returncode == 0
+
+
+def _fork_removed_paths(root: Path, name: str, branch: str) -> list[str]:
+    """Files the `forkcode create --worktree` removal commit deleted from the origin branch."""
+    sha = run(["git", "log", "--format=%H", "-1", "--fixed-strings",
+               f"--grep=chore: fork {name} out to branch {branch}"], cwd=root, check=False).stdout.strip()
+    if not sha:
+        return []
+    return run(["git", "diff-tree", "--no-commit-id", "-r", "--name-only", "--diff-filter=D", sha],
+               cwd=root, check=False).stdout.split()
+
+
+def _merge_worktree_branch(root: Path, src: Path, branch: str) -> list[str]:
+    """`git merge --no-ff` of a worktree fork's branch, resolving the conflicts forkcode
+    itself set up: paths the fork commit deleted from the origin branch and the fork then
+    edited (the fork's version wins), the two sides' `.sessions/INDEX.md` (rows are
+    unioned) and FORK.md/STATE.md present on both sides (the origin keeps its own). The
+    fork's FORK.md and STATE.md are filed under `.sessions/forks/<name>/` so the merge
+    never overwrites the origin's notes. Returns the filed paths (relative to root)."""
+    prefix = f"{root.name}--"
+    name = src.name[len(prefix):] if src.name.startswith(prefix) else src.name
+    index_rel = f"{SESSIONS_DIRNAME}/INDEX.md"
+    had_note = {n: _git_has_path(root, "HEAD", n) for n in FORK_NOTES}
+    fork_notes = [n for n in FORK_NOTES if _git_has_path(root, branch, n)]
+
+    p = run(["git", "merge", "--no-ff", "--no-commit", "-q", branch], cwd=root, check=False)
+    if p.returncode != 0:
+        stages: dict[str, set[int]] = {}
+        for line in run(["git", "ls-files", "-u"], cwd=root, check=False).stdout.splitlines():
+            meta, path = line.split("\t", 1)
+            stages.setdefault(path, set()).add(int(meta.split()[2]))
+        unresolved = []
+        for path, st in stages.items():
+            if 2 not in st and 3 in st:                       # deleted here by the fork commit, edited in the fork
+                run(["git", "checkout", "--theirs", "--", path], cwd=root)
+            elif path == index_rel and {2, 3} <= st:          # both sides exported sessions: keep every row
+                ours = run(["git", "show", f":2:{path}"], cwd=root).stdout
+                theirs = run(["git", "show", f":3:{path}"], cwd=root).stdout
+                extra = [l for l in theirs.splitlines() if l.startswith("| ") and l not in ours]
+                (root / path).write_text(ours.rstrip("\n") + "\n" + "".join(l + "\n" for l in extra))
+            elif path in FORK_NOTES and 2 in st:              # the origin keeps its own notes
+                run(["git", "checkout", "--ours", "--", path], cwd=root)
+            else:
+                unresolved.append(path)
+                continue
+            run(["git", "add", "--", path], cwd=root)
+        if unresolved:
+            run(["git", "merge", "--abort"], cwd=root, check=False)
+            die(f"merge conflict in {', '.join(unresolved)} — run `git merge {branch}` in {root}, "
+                f"resolve it, then `git worktree remove {src}`")
+
+    # Paths the fork took with it and never touched come back too: git would otherwise
+    # honour the origin's deletion (deleted here, unchanged there) and drop them.
+    taken = _fork_removed_paths(root, name, branch)
+    present = set(run(["git", "ls-files", "--", *taken], cwd=root, check=False).stdout.split()) if taken else set()
+    for path in taken:
+        if path not in present and _git_has_path(root, branch, path):
+            run(["git", "checkout", "-q", branch, "--", path], cwd=root)
+
+    filed: list[str] = []
+    if fork_notes:
+        ndir = root / SESSIONS_DIRNAME / "forks" / name
+        ndir.mkdir(parents=True, exist_ok=True)
+        for n in fork_notes:
+            (ndir / n).write_text(run(["git", "show", f"{branch}:{n}"], cwd=root).stdout)
+            filed.append(str((ndir / n).relative_to(root)))
+            if had_note[n]:                                   # the origin keeps its own, even if only the fork edited it
+                run(["git", "checkout", "-q", "HEAD", "--", n], cwd=root)
+            else:                                             # only the fork had it: it moves, not copies
+                run(["git", "rm", "-q", "--cached", "--", n], cwd=root, check=False)
+                (root / n).unlink(missing_ok=True)
+        if not (root / index_rel).exists():
+            append_index(root, [])
+        with (root / index_rel).open("a") as fh:
+            fh.write(f"| {dt.date.today().isoformat()} | fork | `{name}` | "
+                     f"[notes of merged worktree fork {name}](forks/{name}/{fork_notes[0]}) | merged from {branch} |\n")
+        run(["git", "add", "-A", "--", SESSIONS_DIRNAME], cwd=root)
+
+    merging = run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=root, check=False).returncode == 0
+    staged = run(["git", "diff", "--cached", "--quiet"], cwd=root, check=False).returncode != 0
+    if merging or staged:
+        run(["git", "commit", "-q", "-m", f"feat: merge {branch} back"], cwd=root)
+    return filed
+
+
 def cmd_merge(args: argparse.Namespace) -> None:
     cfg = load_config()
     cwd = Path.cwd()
@@ -993,19 +1096,20 @@ def cmd_merge(args: argparse.Namespace) -> None:
     if branch:
         print(f"merge:    worktree {src} (branch {branch}) into {root}")
         if dry:
-            print("[dry-run] would: git merge, git worktree remove, git branch -d")
+            print("[dry-run] would: git merge --no-ff (taking the fork's version of the paths it took with it), "
+                  f"file the fork's FORK.md/STATE.md under {SESSIONS_DIRNAME}/forks/, git worktree remove, git branch -d")
             return
         if git_dirty(src, untracked=False):
             die(f"{src} has uncommitted changes — commit or `forkcode close` it first")
         if git_dirty(root, untracked=False):
             die(f"{root} has uncommitted changes — commit them first")
-        p = run(["git", "merge", "--no-ff", "-q", "-m", f"feat: merge {branch} back", branch], cwd=root, check=False)
-        if p.returncode != 0:
-            die(f"merge conflict — resolve it in {root}, then `git worktree remove {src}`:\n{p.stderr.strip()}")
+        filed = _merge_worktree_branch(root, src, branch)
         run(["git", "worktree", "remove", str(src)], cwd=root)
         run(["git", "branch", "-d", branch], cwd=root, check=False)
         print(f"git:      merged {branch}, worktree removed")
-        log_event("merge", origin=str(root), src=str(src), branch=branch)
+        if filed:
+            print(f"notes:    fork's {', '.join(Path(f).name for f in filed)} filed under {Path(filed[0]).parent}/")
+        log_event("merge", origin=str(root), src=str(src), branch=branch, notes=filed)
         return
 
     dest_rel = args.dest or name
@@ -1070,12 +1174,12 @@ def cmd_list(args: argparse.Namespace) -> None:
         return
     for r in rows:
         if r["kind"] == "fork":
-            print(f"{r['ts'][:16]}  fork   {r['name']:<24} {r['path']}")
-            print(f"{'':25}from {r['origin']}" + (f"   {r['repo']}" if r.get("repo") else ""))
+            print(f"{r['ts'][:16]}  fork   {r['name']:<24} {tilde(r['path'])}")
+            print(f"{'':25}from {tilde(r['origin'])}" + (f"   {r['repo']}" if r.get("repo") else ""))
         elif r["kind"] == "close":
-            print(f"{r['ts'][:16]}  close  {Path(r['path']).name:<24} {r['path']}  ({len(r.get('exported', []))} transcript(s) exported)")
+            print(f"{r['ts'][:16]}  close  {Path(r['path']).name:<24} {tilde(r['path'])}  ({len(r.get('exported', []))} transcript(s) exported)")
         elif r["kind"] == "merge":
-            print(f"{r['ts'][:16]}  merge  {Path(r['src']).name:<24} -> {r['origin']}")
+            print(f"{r['ts'][:16]}  merge  {Path(r['src']).name:<24} -> {tilde(r['origin'])}")
 
 
 def cmd_overview(args: argparse.Namespace) -> None:

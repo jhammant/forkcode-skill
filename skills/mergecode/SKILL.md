@@ -29,7 +29,10 @@ FORKCODE=~/.claude/skills/forkcode/scripts/forkcode
    ```
 
    Worktrees are detected automatically: `--no-ff` merge of the branch, then the
-   worktree and branch are removed.
+   worktree and branch are removed. The paths the fork took with it come back in the
+   fork's version, and the fork's `FORK.md`/`STATE.md` are filed under
+   `.sessions/forks/<name>/`; the origin keeps its own notes. Any other conflict aborts
+   the merge and tells you to run `git merge` by hand.
 4. **Repo forks**: `--archive-repo` archives the GitHub repository afterwards (read-only,
    still visible). Ask before using it. `--copy` merges without history if subtree is
    unavailable or unwanted.

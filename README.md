@@ -112,9 +112,12 @@ them local.
 
 `--worktree` forks inside the same repository: a new branch checked out in
 `../<repo>--<name>`, so two sessions edit the same project without touching each
-other's files, and merging back is an ordinary branch merge. Use it for a
-sub-feature of the same product. Use a new repo when the thing is independently
-useful or will be published.
+other's files. The forked paths are removed from the origin branch until the merge,
+so the origin session cannot keep editing them by accident. `forkcode merge` brings
+them back with a `--no-ff` merge, taking the fork's version of those paths, and files
+the fork's `FORK.md` and `STATE.md` under `.sessions/forks/<name>/` so the origin's
+own notes are never overwritten. Use it for a sub-feature of the same product. Use a
+new repo when the thing is independently useful or will be published.
 
 ## Config
 
