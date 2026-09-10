@@ -1,0 +1,142 @@
+# forkcode
+
+Claude Code sessions drift. You open a window to build one thing, and an hour later
+you are also building a skill, a helper tool, or a second feature in the same
+conversation. Both go slowly. You keep the window open because closing it feels
+like losing the plot, and by Friday there are eighteen windows and no idea which
+one was doing what.
+
+`forkcode` splits the second thing out into its own project and session, closes
+windows without losing anything, merges forks back, and treats the agent
+conversations as assets that live in the repo next to the code they produced.
+
+Three Claude Code skills and one dependency-free Python script:
+
+| skill | what it does |
+|---|---|
+| `/forkcode` | Move the tangent into its own directory, git repo or worktree, GitHub repo if wanted, with a `FORK.md` handoff and the birth transcript. Opens a new Claude / Codex / Kimi session on it. |
+| `/closecode` | Wrap this window up: `STATE.md`, transcript exported into `.sessions/`, ideas drafted into [weave](https://github.com/jhammant/weave), commit, push, session archived, tab closed. `/closecode all` shows what every open window is doing. |
+| `/mergecode` | Fold a fork back into its origin, keeping git history (`git subtree`) and its conversations. Worktree forks merge as branches. |
+
+```mermaid
+flowchart LR
+    A[Session drifts into a second thing] -->|/forkcode| B[New dir + repo or worktree<br/>FORK.md + .sessions/]
+    B --> C[New agent window<br/>reads FORK.md]
+    C -->|/closecode| D[STATE.md + transcript<br/>commit + push + tab closed]
+    D -->|forkcode here / hook| C
+    C -->|/mergecode| A
+```
+
+## Install
+
+```bash
+git clone https://github.com/jhammant/forkcode-skill.git ~/dev/forkcode-skill
+~/dev/forkcode-skill/install.sh            # symlinks the skills, puts `forkcode` on PATH
+~/dev/forkcode-skill/install.sh --hook     # also: every new Claude session starts with `forkcode here`
+```
+
+Requirements: Python 3.9+, git, [`gh`](https://cli.github.com) for creating GitHub
+repos, macOS with iTerm2 or Terminal for opening and closing windows (elsewhere the
+command to run is printed instead). [claude-sessions](https://github.com/jhammant/claude-sessions)
+is optional and powers the per-window overview.
+
+## Usage
+
+Inside a Claude Code session:
+
+```text
+/forkcode            fork the second thing out (it asks name, repo-or-worktree, visibility, agent)
+/closecode           wrap this window up and close it
+/closecode all       what is every open window doing?
+/mergecode           merge a fork back into this repo
+```
+
+From the shell:
+
+```bash
+forkcode inspect                                   # candidate files for a fork
+forkcode create --name my-thing --spec FORK.md --file src/my_thing --visibility public
+forkcode create --name my-feature --spec FORK.md --file src/feature --worktree
+forkcode close --state STATE.md                    # ...and close this tab
+forkcode merge --from ~/dev/my-thing
+forkcode here                                      # what was being done in this directory + resume commands
+forkcode sessions list|export|render               # the repo's transcripts
+forkcode overview                                  # open windows, recent forks and closes
+forkcode list
+forkcode config set agent codex
+```
+
+### What `forkcode here` shows
+
+```text
+here: /Users/jon/dev/recos
+
+STATE.md says:
+  1. Wire the ranking endpoint into the UI
+  2. Decide whether to keep the Redis cache
+
+recent sessions here (5 shown, newest first):
+  2026-09-10 12:41  claude  add a /recommend endpoint that ranks by recency
+                        claude --resume 8f2c1a0e-...
+  2026-09-09 03:07  codex   write tests for the ranker
+                        codex resume 01a07df1-...
+```
+
+With the hook installed this lands in Claude's context at the start of every
+session in that directory, so "carry on" is a complete first message.
+
+## Conversations as code assets
+
+Every fork and close exports the transcript into the repo:
+
+```text
+.sessions/
+  INDEX.md                      date · agent · id · title · note
+  claude/2026-09-10-354003c2.jsonl   raw, lossless
+  claude/2026-09-10-354003c2.md      readable: user/assistant turns, tool calls as one-liners
+  codex/2026-09-09-01a07df1.jsonl
+  codex/2026-09-09-01a07df1.md
+```
+
+A fork starts life with the conversation it was born from. A close adds the session
+that just ended. A merge indexes the fork's transcripts in the origin. `git log`
+tells you who changed the code; `.sessions/` tells you why.
+
+Common secret shapes (API keys, GitHub and Slack tokens, AWS keys, private key
+blocks, bearer tokens, `password=` style assignments) are redacted on export.
+That is a net, not a guarantee. `/closecode` asks before committing transcripts to
+a public repo, and `--sessions none` or a `.sessions/` line in `.gitignore` keeps
+them local.
+
+## Worktree or new repo?
+
+`--worktree` forks inside the same repository: a new branch checked out in
+`../<repo>--<name>`, so two sessions edit the same project without touching each
+other's files, and merging back is an ordinary branch merge. Use it for a
+sub-feature of the same product. Use a new repo when the thing is independently
+useful or will be published.
+
+## Config
+
+`~/.config/forkcode/config.json`, shown and set with `forkcode config`:
+
+| key | default | meaning |
+|---|---|---|
+| `base_dir` | `~/dev` | where new projects go |
+| `org` | your `gh` login | GitHub owner for new repos |
+| `agent` | `claude` | `claude`, `codex`, `kimi`, `none` |
+| `launch` | `window` | `window`, `tab`, `print` |
+| `license` | `mit` | `mit` or `none` |
+| `close_delay` | `6` | seconds between the close summary and the tab closing |
+
+Every fork, close and merge is appended to `~/.config/forkcode/events.jsonl`.
+
+## Tests
+
+```bash
+python3 -m pytest tests/
+```
+
+## License
+
+MIT

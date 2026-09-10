@@ -1,0 +1,1320 @@
+#!/usr/bin/env python3
+"""forkcode — fork, close and merge Claude Code work, keeping the conversations.
+
+A session drifts into building a second thing. `forkcode create` splits that
+thing out into its own directory, repo and agent session, carrying a handoff
+(FORK.md) and the conversation that gave birth to it. `forkcode close` wraps a
+window up: state note, transcripts exported into the repo, commit, push, window
+closed. `forkcode merge` folds a fork back into its origin, history and
+transcripts included. Agent conversations are treated as repo assets: they live
+in `.sessions/` next to the code they produced.
+
+Dependency-free, python3.9+. The deterministic half of the /forkcode, /closecode
+and /mergecode skills — the agent writes the prose and asks the questions.
+
+    forkcode inspect
+    forkcode create --name foo --spec FORK.md --file src/foo --visibility public
+    forkcode create --name foo --spec FORK.md --worktree          # same repo, new branch
+    forkcode close  --state STATE.md
+    forkcode merge  --from ~/dev/foo
+    forkcode sessions [list|export|render]
+    forkcode here                 # what was being done in this dir + resume commands
+    forkcode install-hook         # ...and show that at the start of every session
+    forkcode overview
+    forkcode list
+    forkcode config [set KEY VALUE]
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION = "0.2.0"
+
+CONFIG_DIR = Path(os.environ.get("FORKCODE_CONFIG_DIR", "~/.config/forkcode")).expanduser()
+CONFIG_FILE = CONFIG_DIR / "config.json"
+LOG_FILE = CONFIG_DIR / "events.jsonl"
+SESSIONS_DIRNAME = ".sessions"
+
+DEFAULTS = {
+    "base_dir": "~/dev",        # where new projects are created
+    "org": "",                  # GitHub owner; empty => your gh login
+    "agent": "claude",          # claude | codex | kimi | none
+    "launch": "window",         # window | tab | print
+    "license": "mit",           # mit | none
+    "skills_dir": "~/.claude/skills",
+    "claude_projects": "~/.claude/projects",
+    "codex_sessions": "~/.codex/sessions",
+    "close_delay": "6",         # seconds between the summary and the window closing
+}
+
+# How each agent is started with an opening prompt. {prompt} is shell-quoted.
+AGENT_COMMANDS = {
+    "claude": "claude {prompt}",
+    "codex": "codex {prompt}",
+    "kimi": "kimi",             # no interactive opening-prompt flag; FORK.md is the prompt
+    "none": "",
+}
+
+OPENING_PROMPT = (
+    "Read FORK.md in this directory. It is the handoff from the session that forked "
+    "this project out. Summarise it back to me in two lines, then continue from its "
+    "'Next steps' section."
+)
+
+MIT = """MIT License
+
+Copyright (c) {year} {name}
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
+
+GITIGNORE = """.DS_Store
+.env
+.env.*
+node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+scratchpads/
+"""
+
+# Things that must never land in a committed transcript. Conservative on purpose:
+# a false positive costs a redacted token in a log, a false negative leaks a key.
+SECRET_PATTERNS = [
+    re.compile(r"sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"xox[abprs]-[A-Za-z0-9\-]{10,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"AIza[0-9A-Za-z_\-]{30,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9\-_\.=]{20,}"),
+    re.compile(r"(?i)(?:api[_-]?key|secret|token|password)[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9\-_\.]{16,}"),
+]
+
+
+# ----------------------------------------------------------------- helpers ---
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"forkcode: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        die(f"`{' '.join(cmd)}` failed:\n{p.stderr.strip() or p.stdout.strip()}")
+    return p
+
+
+def have(binary: str) -> bool:
+    return shutil.which(binary) is not None
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULTS)
+    if CONFIG_FILE.exists():
+        try:
+            cfg.update(json.loads(CONFIG_FILE.read_text()))
+        except json.JSONDecodeError as e:
+            die(f"{CONFIG_FILE} is not valid JSON: {e}")
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
+
+
+def log_event(kind: str, **fields) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    rec = {"ts": now_iso(), "kind": kind}
+    rec.update(fields)
+    with LOG_FILE.open("a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="minutes")
+
+
+def gh_login() -> str:
+    if not have("gh"):
+        return ""
+    p = run(["gh", "api", "user", "--jq", ".login"], check=False)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def git_root(path: Path) -> Path | None:
+    p = run(["git", "rev-parse", "--show-toplevel"], cwd=path, check=False)
+    return Path(p.stdout.strip()) if p.returncode == 0 else None
+
+
+def git_identity() -> str:
+    name = run(["git", "config", "--get", "user.name"], check=False).stdout.strip()
+    return name or os.environ.get("USER", "")
+
+
+def git_has_remote(root: Path) -> bool:
+    return bool(run(["git", "remote"], cwd=root, check=False).stdout.strip())
+
+
+def git_dirty(root: Path, untracked: bool = True) -> bool:
+    cmd = ["git", "status", "--porcelain"] + ([] if untracked else ["--untracked-files=no"])
+    return bool(run(cmd, cwd=root, check=False).stdout.strip())
+
+
+def app_running(app: str) -> bool:
+    return run(["pgrep", "-x", app], check=False).returncode == 0
+
+
+def as_str(s: str) -> str:
+    """Quote for embedding inside an AppleScript string literal."""
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def short(s: str, n: int = 80) -> str:
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# ------------------------------------------------------------- terminals ---
+
+ITERM_WINDOW = '''
+tell application "iTerm2"
+    activate
+    set w to (create window with default profile)
+    tell current session of w to write text "%s"
+end tell
+'''
+
+ITERM_TAB = '''
+tell application "iTerm2"
+    activate
+    tell current window
+        set t to (create tab with default profile)
+        tell current session of t to write text "%s"
+    end tell
+end tell
+'''
+
+TERMINAL_WINDOW = '''
+tell application "Terminal"
+    activate
+    do script "%s"
+end tell
+'''
+
+ITERM_CLOSE = '''
+tell application "iTerm2"
+    repeat with w in windows
+        repeat with t in tabs of w
+            repeat with s in sessions of t
+                if unique id of s is "%s" then
+                    close t
+                    return "closed"
+                end if
+            end repeat
+        end repeat
+    end repeat
+end tell
+return "not found"
+'''
+
+TERMINAL_CLOSE = '''
+tell application "Terminal"
+    repeat with w in windows
+        repeat with t in tabs of w
+            if tty of t is "%s" then
+                close t
+                return "closed"
+            end if
+        end repeat
+    end repeat
+end tell
+return "not found"
+'''
+
+
+def terminal_app() -> str | None:
+    if sys.platform != "darwin":
+        return None
+    if app_running("iTerm2"):
+        return "iTerm2"
+    if app_running("Terminal"):
+        return "Terminal"
+    return None
+
+
+def open_terminal(command: str, mode: str, dry_run: bool = False) -> str:
+    """Open `command` in a new terminal window/tab. Returns what happened.
+    Falls back to printing the command if no scriptable terminal is available."""
+    term = terminal_app()
+    if mode == "print" or term is None:
+        print("\nRun this to start the new session:\n\n    " + command + "\n")
+        return "printed"
+    if term == "iTerm2":
+        script = (ITERM_TAB if mode == "tab" else ITERM_WINDOW) % as_str(command)
+    else:
+        script = TERMINAL_WINDOW % as_str(command)
+    if dry_run:
+        print(f"[dry-run] would run osascript against {term}:\n{script}")
+        return "dry-run"
+    p = subprocess.run(["osascript", "-"], input=script, capture_output=True, text=True)
+    if p.returncode != 0:
+        print(f"forkcode: could not drive {term}: {p.stderr.strip()}", file=sys.stderr)
+        print("\nRun this to start the new session:\n\n    " + command + "\n")
+        return "printed"
+    return f"opened {mode} in {term}"
+
+
+def own_tty() -> str | None:
+    """The tty of the terminal this process ultimately runs in (walks up the parents)."""
+    pid = os.getpid()
+    for _ in range(12):
+        p = run(["ps", "-o", "tty=,ppid=", "-p", str(pid)], check=False)
+        parts = p.stdout.split()
+        if len(parts) < 2:
+            return None
+        tty, ppid = parts[0], parts[1]
+        if tty not in ("??", "-", ""):
+            return "/dev/" + tty
+        pid = int(ppid)
+        if pid <= 1:
+            return None
+    return None
+
+
+def close_own_window(delay: float, dry_run: bool = False) -> str:
+    """Close the terminal tab/window this process lives in, after `delay` seconds,
+    from a detached shell so this process can finish printing first."""
+    iterm_id = os.environ.get("ITERM_SESSION_ID", "")
+    script = None
+    if iterm_id and app_running("iTerm2"):
+        script = ITERM_CLOSE % iterm_id.split(":")[-1]
+    elif app_running("Terminal"):
+        tty = own_tty()
+        if tty:
+            script = TERMINAL_CLOSE % tty
+    if script is None:
+        return "no scriptable terminal found — close the window yourself"
+    if dry_run:
+        return "dry-run: would close this terminal tab"
+    shell = f"sleep {delay}; osascript -e {shlex.quote(script)} >/dev/null 2>&1"
+    subprocess.Popen(["sh", "-c", shell], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return f"this tab closes in {delay:g}s"
+
+
+def agent_command(agent: str, template: str | None, prompt: str) -> str:
+    tmpl = template or AGENT_COMMANDS.get(agent)
+    if tmpl is None:
+        die(f"unknown agent '{agent}'; use --agent-cmd to supply a command template")
+    return tmpl.format(prompt=shlex.quote(prompt)).strip()
+
+
+# ------------------------------------------------------------- sessions ---
+# Agent conversations are assets. These helpers find them, render them, scrub
+# them, and copy them into <repo>/.sessions/<agent>/ with an INDEX.md.
+
+def claude_slug(path: Path) -> str:
+    return re.sub(r"[/.]", "-", str(path))
+
+
+def _first_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                return block.get("text", "")
+    return ""
+
+
+def _is_real_prompt(t: str) -> bool:
+    """A user turn typed by a person, not injected instructions or environment context."""
+    if not t or t.startswith("<"):
+        return False
+    head = t[:200]
+    return not any(m in head for m in ("<INSTRUCTIONS>", "AGENTS.md instructions", "<environment_context>", "<permissions"))
+
+
+def claude_session_info(path: Path, full: bool = False) -> dict | None:
+    """Cheap summary of one Claude Code transcript. Reads only the head unless full=True."""
+    sid = path.stem
+    title, cwd, first_ts, last_ts, n = "", "", "", "", 0
+    try:
+        with path.open() as fh:
+            for i, line in enumerate(fh):
+                if not full and i > 400 and title:
+                    break
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if d.get("type") not in ("user", "assistant"):
+                    continue
+                n += 1
+                cwd = cwd or d.get("cwd", "")
+                ts = d.get("timestamp", "")
+                first_ts = first_ts or ts
+                last_ts = ts or last_ts
+                if not title and d.get("type") == "user" and not d.get("isMeta"):
+                    t = _first_text(d.get("message", {}).get("content", "")).strip()
+                    if _is_real_prompt(t):
+                        title = short(t)
+    except OSError:
+        return None
+    if n == 0:
+        return None
+    st = path.stat()
+    return {"agent": "claude", "id": sid, "path": str(path), "title": title, "cwd": cwd,
+            "first": first_ts, "last": last_ts, "messages": n if full else -1,
+            "mtime": st.st_mtime, "bytes": st.st_size}
+
+
+def codex_session_info(path: Path, want_cwd: Path | None = None) -> dict | None:
+    """Summary of one Codex rollout. Returns None fast when the cwd does not match."""
+    try:
+        with path.open() as fh:
+            meta = json.loads(fh.readline())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if meta.get("type") != "session_meta":
+        return None
+    p = meta.get("payload", {})
+    cwd = p.get("cwd", "")
+    if want_cwd is not None:
+        w = str(want_cwd.resolve())
+        if not (cwd == w or cwd.startswith(w + "/")):
+            return None
+    title = ""
+    try:
+        with path.open() as fh:
+            for i, line in enumerate(fh):
+                if i > 3000:
+                    break
+                d = json.loads(line)
+                pl = d.get("payload", {})
+                if d.get("type") == "response_item" and pl.get("type") == "message" and pl.get("role") == "user":
+                    t = next((c.get("text", "") for c in pl.get("content", []) if c.get("type") == "input_text"), "").strip()
+                    if _is_real_prompt(t):
+                        title = short(t)
+                        break
+    except (OSError, json.JSONDecodeError):
+        pass
+    st = path.stat()
+    return {"agent": "codex", "id": p.get("id", path.stem), "path": str(path), "title": title,
+            "cwd": cwd, "first": p.get("timestamp", ""), "last": "",
+            "messages": -1, "mtime": st.st_mtime, "bytes": st.st_size}
+
+
+def find_sessions(root: Path, cfg: dict, agents=("claude", "codex"), limit: int | None = None) -> list[dict]:
+    """Every transcript whose cwd is `root` or inside it, newest first, one per session id."""
+    found: list[dict] = []
+    if "claude" in agents:
+        projects = Path(cfg["claude_projects"]).expanduser()
+        prefix = claude_slug(root.resolve())
+        if projects.exists():
+            files = [f for d in projects.iterdir() if d.is_dir() and (d.name == prefix or d.name.startswith(prefix + "-"))
+                     for f in d.glob("*.jsonl")]
+            files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+            for f in files[:limit] if limit else files:
+                info = claude_session_info(f)
+                if info:
+                    found.append(info)
+    if "codex" in agents:
+        sessions = Path(cfg["codex_sessions"]).expanduser()
+        if sessions.exists():
+            files = sorted(sessions.rglob("rollout-*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)
+            hits = 0
+            for f in files:
+                info = codex_session_info(f, want_cwd=root)
+                if info:
+                    found.append(info)
+                    hits += 1
+                    if limit and hits >= limit:
+                        break
+    seen: set[str] = set()
+    uniq = []
+    for s in sorted(found, key=lambda s: s["mtime"], reverse=True):
+        if s["id"] not in seen:
+            seen.add(s["id"])
+            uniq.append(s)
+    return uniq[:limit] if limit else uniq
+
+
+def current_claude_session(cwd: Path, cfg: dict) -> dict | None:
+    """The transcript being written right now for this cwd: the newest one."""
+    projects = Path(cfg["claude_projects"]).expanduser() / claude_slug(cwd.resolve())
+    if not projects.exists():
+        return None
+    files = sorted(projects.glob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)
+    for f in files:
+        info = claude_session_info(f)
+        if info:
+            return info
+    return None
+
+
+def render_claude(path: Path) -> str:
+    out: list[str] = []
+    with path.open() as fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            t = d.get("type")
+            if t not in ("user", "assistant"):
+                continue
+            msg = d.get("message", {})
+            content = msg.get("content", "")
+            ts = (d.get("timestamp") or "")[:16].replace("T", " ")
+            if isinstance(content, str):
+                blocks = [{"type": "text", "text": content}]
+            else:
+                blocks = content if isinstance(content, list) else []
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt == "text" and b.get("text", "").strip():
+                    text = b["text"].strip()
+                    if t == "user" and (text.startswith("<system-reminder>") or d.get("isMeta")):
+                        continue
+                    who = "**User**" if t == "user" else "**Assistant**"
+                    out.append(f"### {who} · {ts}\n\n{text}\n")
+                elif bt == "tool_use":
+                    inp = b.get("input", {})
+                    brief = inp.get("command") or inp.get("file_path") or inp.get("description") or ""
+                    out.append(f"> tool `{b.get('name')}` {short(str(brief), 100)}\n")
+                elif bt == "tool_result":
+                    res = b.get("content", "")
+                    text = _first_text(res) if not isinstance(res, str) else res
+                    if text.strip():
+                        out.append(f"> result: {short(text, 160)}\n")
+    return "\n".join(out)
+
+
+def render_codex(path: Path) -> str:
+    out: list[str] = []
+    with path.open() as fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if d.get("type") != "response_item":
+                continue
+            p = d.get("payload", {})
+            ts = (d.get("timestamp") or "")[:16].replace("T", " ")
+            pt = p.get("type")
+            if pt == "message" and p.get("role") in ("user", "assistant"):
+                text = "\n".join(c.get("text", "") for c in p.get("content", []) if c.get("type") in ("input_text", "output_text")).strip()
+                if text and not text.startswith("<"):
+                    who = "**User**" if p["role"] == "user" else "**Assistant**"
+                    out.append(f"### {who} · {ts}\n\n{text}\n")
+            elif pt == "agent_message":
+                text = p.get("text") or "\n".join(c.get("text", "") for c in p.get("content", []) if isinstance(c, dict))
+                if text.strip():
+                    out.append(f"### **Assistant** · {ts}\n\n{text.strip()}\n")
+            elif pt in ("function_call", "custom_tool_call"):
+                out.append(f"> tool `{p.get('name')}` {short(str(p.get('arguments') or p.get('input') or ''), 100)}\n")
+    return "\n".join(out)
+
+
+def scrub(text: str) -> tuple[str, int]:
+    hits = 0
+    for pat in SECRET_PATTERNS:
+        text, n = pat.subn("[REDACTED]", text)
+        hits += n
+    return text, hits
+
+
+def sessions_index_path(root: Path) -> Path:
+    return root / SESSIONS_DIRNAME / "INDEX.md"
+
+
+def exported_ids(root: Path) -> set[str]:
+    idx = sessions_index_path(root)
+    if not idx.exists():
+        return set()
+    return set(re.findall(r"`([0-9a-f\-]{8,})`", idx.read_text()))
+
+
+def export_session(info: dict, root: Path, note: str = "") -> dict:
+    """Copy a transcript into <root>/.sessions/<agent>/, scrubbed, with a .md rendering.
+    Returns a record for INDEX.md."""
+    src = Path(info["path"])
+    day = (info["first"] or dt.datetime.fromtimestamp(info["mtime"]).isoformat())[:10]
+    dest_dir = root / SESSIONS_DIRNAME / info["agent"]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    base = f"{day}-{info['id'][:8]}"
+    raw, hits = scrub(src.read_text(errors="replace"))
+    (dest_dir / f"{base}.jsonl").write_text(raw)
+    md_body = render_claude(src) if info["agent"] == "claude" else render_codex(src)
+    md_body, hits2 = scrub(md_body)
+    header = (f"# {info['title'] or '(untitled)'}\n\n"
+              f"- agent: {info['agent']}\n- id: `{info['id']}`\n- cwd: `{info['cwd']}`\n"
+              f"- started: {info['first'][:16].replace('T', ' ') if info['first'] else '?'}\n"
+              + (f"- note: {note}\n" if note else "")
+              + f"- raw: `{base}.jsonl`\n\n---\n\n")
+    (dest_dir / f"{base}.md").write_text(header + md_body)
+    return {"agent": info["agent"], "id": info["id"], "title": info["title"], "day": day,
+            "md": f"{info['agent']}/{base}.md", "note": note, "redacted": hits}
+
+
+def append_index(root: Path, records: list[dict]) -> None:
+    idx = sessions_index_path(root)
+    idx.parent.mkdir(parents=True, exist_ok=True)
+    if not idx.exists():
+        idx.write_text("# Sessions\n\nAgent conversations that produced this code, newest last. "
+                       "Raw transcripts (`.jsonl`) sit next to readable renderings (`.md`). "
+                       "Secrets are scrubbed on export; still review before making a repo public.\n\n"
+                       "| date | agent | id | title | note |\n|---|---|---|---|---|\n")
+    with idx.open("a") as fh:
+        for r in records:
+            fh.write(f"| {r['day']} | {r['agent']} | `{r['id'][:8]}` | [{r['title'] or '(untitled)'}]({r['md']}) | {r['note']} |\n")
+
+
+def export_sessions(root: Path, infos: list[dict], note: str = "") -> list[dict]:
+    done = exported_ids(root)
+    records = [export_session(i, root, note) for i in infos if i["id"][:8] not in done]
+    if records:
+        append_index(root, records)
+    return records
+
+
+# ------------------------------------------------------------- commands ---
+
+def cmd_inspect(args: argparse.Namespace) -> None:
+    """Candidate files for a fork: untracked and modified files in the current repo,
+    or recently touched files if this is not a git repo."""
+    cwd = Path.cwd()
+    root = git_root(cwd)
+    out = {"cwd": str(cwd), "git_root": str(root) if root else None, "untracked": [], "modified": [], "recent": []}
+    if root:
+        p = run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=root, check=False)
+        for line in p.stdout.splitlines():
+            code, path = line[:2], line[3:]
+            (out["untracked"] if code.strip() == "??" else out["modified"]).append(path)
+    else:
+        cutoff = dt.datetime.now().timestamp() - args.hours * 3600
+        for f in cwd.rglob("*"):
+            if f.is_file() and ".git" not in f.parts and f.stat().st_mtime > cutoff:
+                out["recent"].append(str(f.relative_to(cwd)))
+    if args.json:
+        print(json.dumps(out, indent=2))
+        return
+    print(f"cwd:      {out['cwd']}")
+    print(f"git root: {out['git_root'] or '(not a git repo)'}")
+    for key in ("untracked", "modified", "recent"):
+        if out[key]:
+            print(f"\n{key} ({len(out[key])}):")
+            for pth in out[key]:
+                print(f"  {pth}")
+    if not any(out[k] for k in ("untracked", "modified", "recent")):
+        print("\nnothing untracked, modified or recent — a spec-only fork (no --file) may be what you want")
+
+
+def _resolve_files(files: list[str], origin: Path) -> list[Path]:
+    resolved = []
+    for f in files:
+        p = Path(f).resolve() if Path(f).is_absolute() else (origin / f).resolve()
+        if not p.exists():
+            die(f"--file {f}: does not exist (relative to {origin})")
+        try:
+            p.relative_to(origin)
+        except ValueError:
+            die(f"--file {f}: is outside the origin directory {origin}")
+        resolved.append(p)
+    return resolved
+
+
+def _skill_name(repo_name: str) -> str:
+    for suffix in ("-skill", "_skill", "-skills"):
+        if repo_name.endswith(suffix):
+            return repo_name[: -len(suffix)]
+    return repo_name
+
+
+def _read_doc(path_arg: str | None, stdin_flag: bool, what: str) -> str:
+    text = ""
+    if path_arg:
+        p = Path(path_arg).expanduser()
+        if not p.exists():
+            die(f"--{what} {p}: not found")
+        text = p.read_text()
+    elif stdin_flag:
+        text = sys.stdin.read()
+    if not text.strip():
+        die(f"a {what} document is required: --{what} FILE or --{what}-stdin")
+    return text
+
+
+def _move_or_copy(src: Path, dest: Path, mode: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if mode == "copy":
+        (shutil.copytree if src.is_dir() else shutil.copy2)(src, dest)
+    else:
+        shutil.move(str(src), str(dest))
+
+
+def _commit_origin_removal(origin_root: Path, moved: list[str], name: str) -> int:
+    """Stage deletions of tracked paths that were moved out of origin, commit only those."""
+    # `git add` refuses pathspecs that match nothing (the untracked ones are gone), so stage
+    # deletions with rm --cached, then commit exactly the paths that ended up staged.
+    run(["git", "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"] + moved, cwd=origin_root, check=False)
+    staged = run(["git", "diff", "--cached", "--name-only"], cwd=origin_root, check=False).stdout.split()
+    staged = [p for p in staged if any(p == m or p.startswith(m.rstrip("/") + "/") for m in moved)]
+    if not staged:
+        return 0
+    run(["git", "commit", "-q", "-m", f"chore: fork {name} out to its own repo", "--"] + staged, cwd=origin_root)
+    return len(staged)
+
+
+def cmd_create(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    dry = args.dry_run
+    origin_cwd = Path.cwd()
+    origin_git = git_root(origin_cwd)
+    origin_root = origin_git or origin_cwd
+    launch = args.launch or cfg["launch"]
+    agent = args.agent or cfg["agent"]
+    mode = "copy" if args.copy else "move"
+    spec_text = _read_doc(args.spec, args.spec_stdin, "spec")
+    files = _resolve_files(args.file, origin_root)
+
+    if args.worktree:
+        if not origin_git:
+            die("--worktree needs the current directory to be inside a git repository")
+        target = (origin_root.parent / f"{origin_root.name}--{args.name}").resolve()
+        branch = args.branch or f"feat/{args.name}"
+        layout, visibility = "worktree", "none"
+        org = ""
+    else:
+        base_dir = Path(args.dir or cfg["base_dir"]).expanduser()
+        target = (base_dir / args.name).resolve()
+        branch = ""
+        layout = args.layout
+        visibility = args.visibility
+        org = args.org or cfg["org"] or gh_login()
+        if visibility in ("public", "private") and not have("gh"):
+            die("gh (GitHub CLI) not found; use --visibility none for a local-only repo")
+        if visibility in ("public", "private") and not org:
+            die("could not determine a GitHub owner; pass --org or `forkcode config set org NAME`")
+    license_kind = args.license or cfg["license"]
+    if target.exists():
+        die(f"{target} already exists — pick another --name or --dir")
+
+    # Which conversation gave birth to this fork?
+    birth = None
+    if not args.no_sessions:
+        if args.origin_session:
+            projects = Path(cfg["claude_projects"]).expanduser() / claude_slug(origin_cwd.resolve())
+            cand = projects / f"{args.origin_session}.jsonl"
+            birth = claude_session_info(cand) if cand.exists() else None
+        else:
+            birth = current_claude_session(origin_cwd, cfg)
+
+    dest_root = target / "skill" if layout == "skill" else target
+    print(f"fork:     {args.name}")
+    print(f"from:     {origin_root}")
+    print(f"to:       {target}  (layout: {layout}{', branch ' + branch if branch else ''})")
+    if layout != "worktree":
+        print(f"github:   {org + '/' + args.name if visibility != 'none' else '(local only)'}  [{visibility}]")
+    print(f"files:    {len(files)} to {mode}")
+    for f in files:
+        print(f"            {f.relative_to(origin_root)}")
+    print(f"session:  {birth['id'][:8] + ' — ' + birth['title'] if birth else '(none captured)'}")
+    print(f"launch:   {agent} in a new {launch}")
+    if dry:
+        print("\n[dry-run] nothing done")
+        open_terminal(f"cd {shlex.quote(str(target))} && {agent_command(agent, args.agent_cmd, OPENING_PROMPT)}", launch, dry_run=True)
+        return
+
+    # 1. directory + git
+    if layout == "worktree":
+        run(["git", "worktree", "add", "-q", "-b", branch, str(target)], cwd=origin_root)
+        dest_root = target
+    else:
+        dest_root.mkdir(parents=True)
+        run(["git", "init", "-q", "-b", "main"], cwd=target)
+
+    # 2. move/copy the tangent files
+    moved: list[str] = []
+    for src in files:
+        rel = src.relative_to(origin_root)
+        if layout == "skill" and len(files) == 1 and src.is_dir() and (src / "SKILL.md").exists():
+            # A lone directory that already *is* a skill is flattened into skill/.
+            for child in list(src.iterdir()):
+                _move_or_copy(child, dest_root / child.name, mode)
+            if mode == "move" and src.exists() and not any(src.iterdir()):
+                src.rmdir()
+        elif layout == "skill":
+            _move_or_copy(src, dest_root / rel.name, mode)
+        else:
+            _move_or_copy(src, dest_root / rel, mode)
+        moved.append(str(rel))
+    if mode == "move" and origin_git and moved:
+        n = _commit_origin_removal(origin_root, moved, args.name)
+        if n:
+            print(f"origin:   committed removal of {n} tracked path(s)")
+
+    # 3. handoff + scaffolding (never overwrite something that was moved in)
+    stamp = now_iso()
+    provenance = (
+        f"\n\n---\n\n## Provenance\n\n"
+        f"- Forked by `forkcode` on {stamp}\n"
+        f"- Origin: `{origin_root}`" + (f" on branch `{branch}`" if branch else "") + "\n"
+        + (f"- Birth conversation: `{birth['id']}` — \"{birth['title']}\" (exported to `.sessions/`)\n" if birth else "")
+        + f"- Resume the origin conversation with `cd {origin_root} && claude -r`\n"
+        + (f"- Files {mode}d here: " + ", ".join(f"`{m}`" for m in moved) + "\n" if moved else "- No files were moved; this fork started from the spec alone.\n")
+    )
+    (target / "FORK.md").write_text(spec_text.rstrip() + provenance)
+    if layout != "worktree":
+        if not (target / ".gitignore").exists():
+            (target / ".gitignore").write_text(GITIGNORE)
+        if license_kind == "mit" and not (target / "LICENSE").exists():
+            (target / "LICENSE").write_text(MIT.format(year=dt.date.today().year, name=git_identity()))
+        if not (target / "README.md").exists():
+            first_line = next((l.lstrip("# ").strip() for l in spec_text.splitlines() if l.strip()), args.name)
+            (target / "README.md").write_text(f"# {args.name}\n\n{first_line}\n\nSee `FORK.md` for the origin and current state of this project.\n")
+    exported = export_sessions(target, [birth], note="origin session this fork was split from") if birth else []
+    if exported and exported[0]["redacted"]:
+        print(f"session:  exported with {exported[0]['redacted']} secret-looking string(s) redacted")
+    run(["git", "add", "-A"], cwd=target)
+    run(["git", "commit", "-q", "-m", f"chore: fork {args.name} from {origin_root.name}"], cwd=target)
+
+    # 4. skill symlink
+    if layout == "skill":
+        skills_dir = Path(cfg["skills_dir"]).expanduser()
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        link = skills_dir / _skill_name(args.name)
+        if link.exists() or link.is_symlink():
+            print(f"skill:    {link} already exists — not touching it")
+        else:
+            link.symlink_to(dest_root)
+            print(f"skill:    {link} -> {dest_root}")
+
+    # 5. GitHub
+    repo_url = ""
+    if visibility != "none":
+        p = run(["gh", "repo", "create", f"{org}/{args.name}", f"--{visibility}", "--source", str(target),
+                 "--remote", "origin", "--push"], check=False)
+        if p.returncode != 0:
+            print(f"forkcode: gh repo create failed (repo is still fine locally):\n{p.stderr.strip()}", file=sys.stderr)
+        else:
+            repo_url = f"https://github.com/{org}/{args.name}"
+            print(f"github:   {repo_url}")
+
+    log_event("fork", name=args.name, path=str(target), origin=str(origin_root), repo=repo_url, branch=branch,
+              files=moved, mode=mode, layout=layout, agent=agent, session=birth["id"] if birth else "")
+
+    # 6. launch
+    cmd = f"cd {shlex.quote(str(target))}"
+    if agent != "none":
+        cmd += f" && {agent_command(agent, args.agent_cmd, OPENING_PROMPT)}"
+    if args.no_launch:
+        print(f"\nnot launching (--no-launch). To start:\n\n    {cmd}\n")
+    else:
+        result = open_terminal(cmd, launch)
+        print(f"launch:   {result}")
+        if agent == "kimi" and result != "printed":
+            print("          kimi has no opening-prompt flag — tell it: 'read FORK.md and continue from Next steps'")
+    print(f"\ndone. FORK.md is in {target}")
+
+
+def cmd_sessions(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    cwd = Path.cwd()
+    root = git_root(cwd) or cwd
+    if args.action == "render":
+        p = Path(args.path)
+        if not p.exists():
+            die(f"{p}: not found")
+        print(render_claude(p) if '"sessionId"' in p.read_text(errors="replace")[:2000] else render_codex(p))
+        return
+    infos = find_sessions(root, cfg)
+    if args.action == "list":
+        cur = current_claude_session(cwd, cfg)
+        done = exported_ids(root)
+        print(f"{len(infos)} session(s) for {root}\n")
+        for s in infos:
+            flags = []
+            if cur and s["id"] == cur["id"]:
+                flags.append("current")
+            if s["id"][:8] in done:
+                flags.append("exported")
+            when = dt.datetime.fromtimestamp(s["mtime"]).strftime("%Y-%m-%d %H:%M")
+            print(f"{when}  {s['agent']:<6} {s['id'][:8]}  {s['title'] or '(untitled)':<60} {' '.join(flags)}")
+        return
+    if args.action == "export":
+        if args.current:
+            cur = current_claude_session(cwd, cfg)
+            infos = [cur] if cur else []
+        elif args.id:
+            infos = [s for s in infos if s["id"].startswith(args.id)]
+        if not infos:
+            die("no matching sessions")
+        recs = export_sessions(root, infos, note=args.note or "")
+        if not recs:
+            print("nothing new to export (already in .sessions/INDEX.md)")
+            return
+        for r in recs:
+            print(f"exported {r['agent']} {r['id'][:8]}  {r['title'] or '(untitled)'}" + (f"  [{r['redacted']} redacted]" if r["redacted"] else ""))
+        print(f"\n{root / SESSIONS_DIRNAME}/INDEX.md updated")
+
+
+def cmd_close(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    cwd = Path.cwd()
+    root = git_root(cwd)
+    dry = args.dry_run
+    state_text = _read_doc(args.state, args.state_stdin, "state") if (args.state or args.state_stdin) else ""
+    cur = current_claude_session(cwd, cfg)
+
+    print(f"close:    {root or cwd}")
+    print(f"session:  {cur['id'][:8] + ' — ' + cur['title'] if cur else '(no Claude transcript found for this directory)'}")
+    if dry:
+        print("[dry-run] nothing done")
+        return
+
+    exported: list[dict] = []
+    if root:
+        if state_text:
+            (root / "STATE.md").write_text(state_text.rstrip() + f"\n\n---\n_Updated by `forkcode close` on {now_iso()}_\n")
+            print("state:    STATE.md written")
+        if args.sessions != "none":
+            infos = find_sessions(root, cfg) if args.sessions == "all" else ([cur] if cur else [])
+            exported = export_sessions(root, infos, note="closed here")
+            if exported:
+                red = sum(r["redacted"] for r in exported)
+                print(f"sessions: exported {len(exported)} transcript(s) to .sessions/" + (f" ({red} secret-looking strings redacted)" if red else ""))
+            else:
+                print("sessions: nothing new to export")
+        if git_dirty(root):
+            run(["git", "add", "-A"], cwd=root)
+            title = short(cur["title"], 60) if cur and cur["title"] else "checkpoint"
+            run(["git", "commit", "-q", "-m", f"chore: close session — {title}"], cwd=root)
+            print("git:      committed")
+        else:
+            print("git:      nothing to commit")
+        if not args.no_push and git_has_remote(root):
+            p = run(["git", "push", "-q"], cwd=root, check=False)
+            if p.returncode != 0:
+                p = run(["git", "push", "-q", "-u", "origin", "HEAD"], cwd=root, check=False)
+            print("git:      pushed" if p.returncode == 0 else f"git:      push failed: {p.stderr.strip()[:200]}")
+    else:
+        print("git:      not a repository — STATE.md and transcripts not written (nowhere to keep them)")
+
+    if cur and have("claude-sessions"):
+        p = run(["claude-sessions", "archive", cur["id"]], check=False)
+        print("archive:  " + ("archived in claude-sessions" if p.returncode == 0 else f"claude-sessions archive failed: {p.stderr.strip()[:120]}"))
+
+    log_event("close", path=str(root or cwd), session=cur["id"] if cur else "",
+              exported=[r["id"] for r in exported], state=bool(state_text))
+
+    if cur:
+        print(f"resume:   cd {shlex.quote(str(root or cwd))} && claude --resume {cur['id']}")
+    if args.keep_open:
+        print("window:   left open (--keep-open)")
+    else:
+        delay = float(args.close_delay if args.close_delay is not None else cfg["close_delay"])
+        print("window:   " + close_own_window(delay))
+
+
+def cmd_close_window(args: argparse.Namespace) -> None:
+    """Close the terminal tab this runs in, after a short delay (the skill calls this last)."""
+    print("window:   " + close_own_window(args.delay, dry_run=args.dry_run))
+
+
+def _is_worktree_of(candidate: Path, root: Path) -> str:
+    """Return the branch if `candidate` is a linked worktree of `root`, else ''."""
+    p = run(["git", "worktree", "list", "--porcelain"], cwd=root, check=False)
+    cur_path, branch = "", ""
+    for line in p.stdout.splitlines() + [""]:
+        if line.startswith("worktree "):
+            cur_path = line[9:]
+        elif line.startswith("branch "):
+            branch = line[7:].replace("refs/heads/", "")
+        elif line == "":
+            if cur_path and Path(cur_path).resolve() == candidate.resolve() and Path(cur_path).resolve() != root.resolve():
+                return branch
+            cur_path, branch = "", ""
+    return ""
+
+
+def cmd_merge(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    cwd = Path.cwd()
+    root = git_root(cwd)
+    if not root:
+        die("run merge from inside the origin repository")
+    src = Path(args.src).expanduser().resolve()
+    if not src.exists():
+        die(f"{src}: not found")
+    dry = args.dry_run
+    name = src.name
+    branch = _is_worktree_of(src, root)
+
+    if branch:
+        print(f"merge:    worktree {src} (branch {branch}) into {root}")
+        if dry:
+            print("[dry-run] would: git merge, git worktree remove, git branch -d")
+            return
+        if git_dirty(src, untracked=False):
+            die(f"{src} has uncommitted changes — commit or `forkcode close` it first")
+        if git_dirty(root, untracked=False):
+            die(f"{root} has uncommitted changes — commit them first")
+        p = run(["git", "merge", "--no-ff", "-q", "-m", f"feat: merge {branch} back", branch], cwd=root, check=False)
+        if p.returncode != 0:
+            die(f"merge conflict — resolve it in {root}, then `git worktree remove {src}`:\n{p.stderr.strip()}")
+        run(["git", "worktree", "remove", str(src)], cwd=root)
+        run(["git", "branch", "-d", branch], cwd=root, check=False)
+        print(f"git:      merged {branch}, worktree removed")
+        log_event("merge", origin=str(root), src=str(src), branch=branch)
+        return
+
+    dest_rel = args.dest or name
+    dest = root / dest_rel
+    src_git = git_root(src)
+    print(f"merge:    {src} -> {dest}")
+    if dest.exists():
+        die(f"{dest} already exists — pass --dest to choose another location")
+    if dry:
+        print(f"[dry-run] would: {'git subtree add (keeps history)' if src_git else 'copy files'} + commit")
+        return
+    if git_dirty(root, untracked=False):
+        die(f"{root} has uncommitted changes — commit them first")
+    if src_git and git_dirty(src, untracked=False):
+        die(f"{src} has uncommitted changes — commit or `forkcode close` it first")
+
+    used_subtree = False
+    if src_git and not args.copy:
+        head = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=src, check=False).stdout.strip() or "main"
+        p = run(["git", "subtree", "add", "--prefix", dest_rel, str(src), head, "-m",
+                 f"feat: merge {name} back from its own repo"], cwd=root, check=False)
+        used_subtree = p.returncode == 0
+        if not used_subtree:
+            print(f"git:      subtree unavailable ({short(p.stderr.strip(), 80)}) — copying instead")
+    if not used_subtree:
+        shutil.copytree(src, dest, ignore=shutil.ignore_patterns(".git"))
+        run(["git", "add", "-A", "--", dest_rel], cwd=root)
+        run(["git", "commit", "-q", "-m", f"feat: merge {name} back from its own repo"], cwd=root)
+    print(f"git:      merged {'with history (git subtree)' if used_subtree else 'by copy'}")
+
+    # Fold the fork's transcripts into the origin's .sessions/ so they stay findable.
+    fork_sessions = dest / SESSIONS_DIRNAME
+    if fork_sessions.exists():
+        idx = sessions_index_path(root)
+        idx.parent.mkdir(parents=True, exist_ok=True)
+        rel_idx = os.path.relpath(fork_sessions / "INDEX.md", idx.parent)
+        if not idx.exists():
+            append_index(root, [])
+        with idx.open("a") as fh:
+            fh.write(f"| {dt.date.today().isoformat()} | fork | `{name}` | [sessions of merged fork {name}]({rel_idx}) | merged from {src} |\n")
+        run(["git", "add", "-A", "--", SESSIONS_DIRNAME], cwd=root)
+        run(["git", "commit", "-q", "-m", f"chore: index sessions of merged fork {name}"], cwd=root)
+        print("sessions: fork transcripts indexed in .sessions/INDEX.md")
+
+    if args.archive_repo and have("gh"):
+        remote = run(["git", "remote", "get-url", "origin"], cwd=src, check=False).stdout.strip() if src_git else ""
+        m = re.search(r"github\.com[:/]([^/]+/[^/.]+)", remote)
+        if m:
+            p = run(["gh", "repo", "archive", m.group(1), "-y"], check=False)
+            print(f"github:   {'archived ' + m.group(1) if p.returncode == 0 else 'archive failed: ' + p.stderr.strip()[:120]}")
+    log_event("merge", origin=str(root), src=str(src), dest=str(dest), subtree=used_subtree)
+    print(f"\ndone. {src} is untouched; delete it when you are happy with the merge.")
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    if not LOG_FILE.exists():
+        print("no forkcode events yet")
+        return
+    rows = [json.loads(l) for l in LOG_FILE.read_text().splitlines() if l.strip()]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    for r in rows:
+        if r["kind"] == "fork":
+            print(f"{r['ts'][:16]}  fork   {r['name']:<24} {r['path']}")
+            print(f"{'':25}from {r['origin']}" + (f"   {r['repo']}" if r.get("repo") else ""))
+        elif r["kind"] == "close":
+            print(f"{r['ts'][:16]}  close  {Path(r['path']).name:<24} {r['path']}  ({len(r.get('exported', []))} transcript(s) exported)")
+        elif r["kind"] == "merge":
+            print(f"{r['ts'][:16]}  merge  {Path(r['src']).name:<24} -> {r['origin']}")
+
+
+def cmd_overview(args: argparse.Namespace) -> None:
+    """What am I doing everywhere? Open windows (via claude-sessions), recent forks, and
+    which of those directories already carry a STATE.md."""
+    cfg = load_config()
+    if have("claude-sessions"):
+        if args.open:
+            subprocess.run(["claude-sessions", "page", "--open"])
+            return
+        subprocess.run(["claude-sessions", "save"], capture_output=True)
+        p = run(["claude-sessions", "list"], check=False)
+        print(p.stdout.rstrip())
+    else:
+        print("claude-sessions is not installed, so open windows cannot be listed.")
+        print("Install it from https://github.com/jhammant/claude-sessions to get the per-window view.")
+    print("\nrecent forkcode events:")
+    cmd_list(argparse.Namespace(json=False))
+    events = [json.loads(l) for l in LOG_FILE.read_text().splitlines() if l.strip()] if LOG_FILE.exists() else []
+    dirs = {e.get("path") for e in events if e.get("path")}
+    if dirs:
+        print("\nstate notes:")
+        for d in sorted(dirs):
+            p = Path(d)
+            if p.exists():
+                print(f"  {'STATE.md' if (p / 'STATE.md').exists() else '   -    '}  {'FORK.md' if (p / 'FORK.md').exists() else '   -   '}  {d}")
+
+
+def _resume_cmd(s: dict) -> str:
+    if s["agent"] == "claude":
+        return f"claude --resume {s['id']}"
+    if s["agent"] == "codex":
+        return f"codex resume {s['id']}"
+    return ""
+
+
+def _section(text: str, heading: str, max_lines: int = 12) -> str:
+    """Lines under a markdown heading containing `heading` (case-insensitive)."""
+    lines = text.splitlines()
+    out: list[str] = []
+    grab = False
+    for line in lines:
+        if line.startswith("#"):
+            if grab:
+                break
+            grab = heading.lower() in line.lower()
+            continue
+        if grab and line.strip():
+            out.append(line)
+            if len(out) >= max_lines:
+                break
+    return "\n".join(out)
+
+
+def cmd_here(args: argparse.Namespace) -> None:
+    """What was being done in this directory, and how to pick it up again."""
+    cfg = load_config()
+    cwd = Path.cwd()
+    root = git_root(cwd) or cwd
+    limit = args.limit
+    sessions = find_sessions(root, cfg, limit=limit)
+    cur = current_claude_session(cwd, cfg) if not args.hook else None
+    state = (root / "STATE.md").read_text() if (root / "STATE.md").exists() else ""
+    fork = (root / "FORK.md").read_text() if (root / "FORK.md").exists() else ""
+    if args.hook and not (sessions or state or fork):
+        return  # nothing to say: stay silent so the hook adds no noise in fresh dirs
+    lines: list[str] = []
+    if args.hook:
+        lines.append(f"<forkcode-here dir=\"{root}\">")
+        lines.append("Previous work in this directory (from `forkcode here`). Offer to resume if the user's first message is vague.")
+    else:
+        lines.append(f"here: {root}")
+    if state:
+        head = _section(state, "next", 8) or "\n".join(l for l in state.splitlines()[:12] if l.strip())
+        lines.append("\nSTATE.md says:\n" + "\n".join("  " + l for l in head.splitlines()))
+    if fork:
+        nxt = _section(fork, "next", 8)
+        first = next((l.lstrip("# ").strip() for l in fork.splitlines() if l.strip()), "")
+        lines.append(f"\nFORK.md: {first}" + ("\n" + "\n".join("  " + l for l in nxt.splitlines()) if nxt else ""))
+    if sessions:
+        lines.append(f"\nrecent sessions here ({len(sessions)} shown, newest first):")
+        for s in sessions:
+            when = dt.datetime.fromtimestamp(s["mtime"]).strftime("%Y-%m-%d %H:%M")
+            tag = " (this session)" if cur and s["id"] == cur["id"] else ""
+            lines.append(f"  {when}  {s['agent']:<6} {s['title'] or '(untitled)'}{tag}")
+            lines.append(f"{'':22}{_resume_cmd(s)}")
+    if args.hook:
+        lines.append("</forkcode-here>")
+    print("\n".join(lines))
+
+
+HOOK_MARK = "forkcode here --hook"
+
+
+def _settings_path() -> Path:
+    return Path(os.environ.get("CLAUDE_SETTINGS", "~/.claude/settings.json")).expanduser()
+
+
+def cmd_install_hook(args: argparse.Namespace) -> None:
+    """Add a SessionStart hook so every new Claude session in a directory starts with
+    `forkcode here` in its context: the previous sessions, STATE.md and FORK.md."""
+    sp = _settings_path()
+    settings = json.loads(sp.read_text()) if sp.exists() else {}
+    hooks = settings.setdefault("hooks", {})
+    starts = hooks.setdefault("SessionStart", [])
+    script = Path(__file__).resolve()
+    entry = {"type": "command", "command": f"python3 {shlex.quote(str(script))} here --hook --limit 5 2>/dev/null || true",
+             "timeout": 10, "statusMessage": "Recalling what was being done here"}
+    if args.uninstall:
+        for group in starts:
+            group["hooks"] = [h for h in group.get("hooks", []) if HOOK_MARK not in h.get("command", "")]
+        hooks["SessionStart"] = [g for g in starts if g.get("hooks")]
+        sp.write_text(json.dumps(settings, indent=2) + "\n")
+        print(f"removed the forkcode SessionStart hook from {sp}")
+        return
+    for group in starts:
+        for h in group.get("hooks", []):
+            if HOOK_MARK in h.get("command", ""):
+                print(f"already installed in {sp}")
+                return
+    if starts and "matcher" not in starts[0]:
+        starts[0].setdefault("hooks", []).append(entry)
+    else:
+        starts.append({"hooks": [entry]})
+    sp.parent.mkdir(parents=True, exist_ok=True)
+    sp.write_text(json.dumps(settings, indent=2) + "\n")
+    print(f"installed SessionStart hook in {sp}\nnew Claude sessions will start with `forkcode here` in context")
+
+
+def cmd_config(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    if args.action == "set":
+        if args.key not in DEFAULTS:
+            die(f"unknown key '{args.key}'; known: {', '.join(DEFAULTS)}")
+        cfg[args.key] = args.value
+        save_config(cfg)
+        print(f"{args.key} = {args.value}")
+        return
+    shown = dict(cfg)
+    if not shown["org"]:
+        shown["org"] = (gh_login() or "?") + "  (from gh; `forkcode config set org NAME` to pin)"
+    for k, v in shown.items():
+        print(f"{k:<16} {v}")
+    print(f"\nconfig file: {CONFIG_FILE}")
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(prog="forkcode", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=VERSION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("inspect", help="list candidate files for the fork")
+    p.add_argument("--hours", type=float, default=6, help="if not a git repo, files touched in the last N hours")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_inspect)
+
+    p = sub.add_parser("create", help="split work out into a new project (or worktree) and open a session there")
+    p.add_argument("--name", required=True, help="repo / directory name")
+    p.add_argument("--spec", help="path to the handoff markdown (becomes FORK.md)")
+    p.add_argument("--spec-stdin", action="store_true", help="read the handoff markdown from stdin")
+    p.add_argument("--file", action="append", default=[], help="file or directory to move (repeatable)")
+    p.add_argument("--copy", action="store_true", help="copy instead of move")
+    p.add_argument("--worktree", action="store_true", help="fork inside the same repo: new branch in a linked worktree")
+    p.add_argument("--branch", help="branch name for --worktree (default feat/<name>)")
+    p.add_argument("--dir", help="parent directory for the new project (default: config base_dir)")
+    p.add_argument("--layout", choices=["project", "skill"], default="project",
+                   help="skill: put files under skill/ and symlink into the skills dir")
+    p.add_argument("--org", help="GitHub owner (default: config org, else your gh login)")
+    p.add_argument("--visibility", choices=["public", "private", "none"], default="none",
+                   help="create the GitHub repo public/private, or none for local only")
+    p.add_argument("--license", choices=["mit", "none"], help="license to add (default: config)")
+    p.add_argument("--agent", choices=list(AGENT_COMMANDS), help="agent to open the new session with")
+    p.add_argument("--agent-cmd", help="command template for a custom agent, e.g. 'myagent {prompt}'")
+    p.add_argument("--launch", choices=["window", "tab", "print"], help="new window, a tab, or just print the command")
+    p.add_argument("--tab", dest="launch", action="store_const", const="tab", help="shorthand for --launch tab")
+    p.add_argument("--no-launch", action="store_true", help="set everything up but do not open a session")
+    p.add_argument("--origin-session", help="Claude session id that gave birth to this fork (default: newest for cwd)")
+    p.add_argument("--no-sessions", action="store_true", help="do not export the birth conversation into .sessions/")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_create)
+
+    p = sub.add_parser("close", help="wrap this window up: STATE.md, transcripts, commit, push, archive, close")
+    p.add_argument("--state", help="path to the STATE.md text the agent wrote")
+    p.add_argument("--state-stdin", action="store_true")
+    p.add_argument("--sessions", choices=["current", "all", "none"], default="current",
+                   help="which transcripts to export into .sessions/ (default: the current one)")
+    p.add_argument("--no-push", action="store_true")
+    p.add_argument("--keep-open", action="store_true", help="do everything except close the terminal tab")
+    p.add_argument("--close-delay", type=float, help="seconds before the tab closes (default: config)")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_close)
+
+    p = sub.add_parser("close-window", help="close the terminal tab this command runs in (after --delay seconds)")
+    p.add_argument("--delay", type=float, default=2)
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_close_window)
+
+    p = sub.add_parser("merge", help="fold a fork (repo or worktree) back into the origin repo you are in")
+    p.add_argument("--from", dest="src", required=True, help="path of the forked project or worktree")
+    p.add_argument("--dest", help="subdirectory to merge a repo fork into (default: the fork's name)")
+    p.add_argument("--copy", action="store_true", help="copy files instead of git subtree (drops history)")
+    p.add_argument("--archive-repo", action="store_true", help="archive the fork's GitHub repo afterwards")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_merge)
+
+    p = sub.add_parser("sessions", help="list, export or render agent transcripts for this repo")
+    p.add_argument("action", nargs="?", default="list", choices=["list", "export", "render"])
+    p.add_argument("path", nargs="?", help="transcript to render (render only)")
+    p.add_argument("--current", action="store_true", help="export: only the session running now")
+    p.add_argument("--id", help="export: a session id prefix")
+    p.add_argument("--note", help="export: note for INDEX.md")
+    p.set_defaults(fn=cmd_sessions)
+
+    p = sub.add_parser("overview", help="open windows, recent forks/closes, and which dirs have STATE.md")
+    p.add_argument("--open", action="store_true", help="open the claude-sessions HTML page instead")
+    p.set_defaults(fn=cmd_overview)
+
+    p = sub.add_parser("here", help="what was being done in this directory, with resume commands")
+    p.add_argument("--limit", type=int, default=8, help="how many recent sessions to show")
+    p.add_argument("--hook", action="store_true", help="compact output for a SessionStart hook; silent if nothing to say")
+    p.set_defaults(fn=cmd_here)
+
+    p = sub.add_parser("install-hook", help="run `forkcode here` at the start of every Claude Code session")
+    p.add_argument("--uninstall", action="store_true")
+    p.set_defaults(fn=cmd_install_hook)
+
+    p = sub.add_parser("list", help="show forks, closes and merges made so far")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_list)
+
+    p = sub.add_parser("config", help="show or set defaults")
+    p.add_argument("action", nargs="?", choices=["set"])
+    p.add_argument("key", nargs="?")
+    p.add_argument("value", nargs="?")
+    p.set_defaults(fn=cmd_config)
+
+    args = ap.parse_args(argv)
+    if args.cmd == "config" and args.action == "set" and (not args.key or args.value is None):
+        ap.error("config set KEY VALUE")
+    if args.cmd == "sessions" and args.action == "render" and not args.path:
+        ap.error("sessions render PATH")
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
