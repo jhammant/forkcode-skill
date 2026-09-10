@@ -45,3 +45,6 @@ Not exercised for real: `merge --archive-repo`, Terminal.app, Kimi launch.
 - A worktree fork removes its paths from the origin branch so the origin session cannot
   keep editing them; the merge restores them from the fork-removal commit. Worth writing
   up as a pattern for agent-driven worktrees.
+
+---
+_Updated by `forkcode close` on 2026-09-10T13:14+01:00_
