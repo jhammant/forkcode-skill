@@ -192,7 +192,11 @@ def git_dirty(root: Path, untracked: bool = True) -> bool:
 
 
 def app_running(app: str) -> bool:
-    return run(["pgrep", "-x", app], check=False).returncode == 0
+    """Ask System Events; pgrep sees iTerm2 only by its full bundle path."""
+    if sys.platform != "darwin":
+        return False
+    p = run(["osascript", "-e", f'tell application "System Events" to return (name of processes) contains "{app}"'], check=False)
+    return p.returncode == 0 and p.stdout.strip() == "true"
 
 
 def as_str(s: str) -> str:
