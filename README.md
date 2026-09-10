@@ -109,11 +109,21 @@ A fork starts life with the conversation it was born from. A close adds the sess
 that just ended. A merge indexes the fork's transcripts in the origin. `git log`
 tells you who changed the code; `.sessions/` tells you why.
 
-Common secret shapes (API keys, GitHub and Slack tokens, AWS keys, private key
-blocks, bearer tokens, `password=` style assignments) are redacted on export.
-That is a net, not a guarantee. `/closecode` asks before committing transcripts to
-a public repo, and `--sessions none` or a `.sessions/` line in `.gitignore` keeps
-them local.
+What gets removed on export, in order:
+
+- `attachment` records: the harness's injected files (your CLAUDE.md, memories, skill
+  bodies, hook output) travel in these, not in the conversation. Dropped whole.
+- `<system-reminder>` blocks and hook output inside turns: replaced with a marker.
+- Common secret shapes: API keys, GitHub and Slack tokens, AWS keys, private key blocks,
+  bearer tokens, `password=` style assignments. Replaced with `[REDACTED]`.
+- Email addresses, replaced with `[EMAIL]`.
+- Your own terms: one per line in `~/.config/forkcode/private.txt`, literal or `/regex/`,
+  case-insensitive. Private repo names, people, clients. Replaced with `[PRIVATE]`.
+
+That is a net, not a guarantee: a transcript is everything the agent saw, including
+tool output. `/closecode` asks before committing transcripts to a public repo. Grep
+the export for your own name before pushing; `--sessions none` or a `.sessions/` line in
+`.gitignore` keeps them local.
 
 ## Worktree or new repo?
 

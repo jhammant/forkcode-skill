@@ -561,10 +561,92 @@ def render_codex(path: Path) -> str:
     return "\n".join(out)
 
 
-def scrub(text: str) -> tuple[str, int]:
+PRIVATE_FILE = CONFIG_DIR / "private.txt"
+# The local part may not begin right after a backslash: in JSON-escaped text that would eat
+# the `n` of a `\n` and leave a dangling escape. It also keeps `@decorator` out.
+EMAIL_RE = re.compile(r"(?<!\\)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Injected context (CLAUDE.md, hook output, memories) rides along inside user turns; it is
+# not the conversation and it is where personal configuration leaks from. Strip it whole.
+SYSTEM_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+# Same, but unable to cross the end of a JSON string: only escaped pairs or non-quote chars.
+SYSTEM_REMINDER_JSON_RE = re.compile(r"<system-reminder>(?:[^\"\\]|\\.)*?</system-reminder>")
+# Hook output (SessionStart and friends) lands unwrapped in the first turns and is where
+# learned preferences, quota and other per-user hook state come from. Everything from the
+# first hook line to the end of the enclosing JSON string goes; the harness boilerplate that
+# follows it (cwd, platform, date) is no loss.
+HOOK_OUTPUT_RE = re.compile(
+    r"(?:Session|Pre|Post|User|Stop|Notification|Subagent)\w*:\S* hook (?:success|failure|error|blocked):"
+    r".*?(?=(?<!\\)\"|$)", re.DOTALL)   # to the end of the enclosing JSON string, or of the text
+
+
+def private_patterns() -> list[re.Pattern]:
+    """One entry per line in ~/.config/forkcode/private.txt: a literal string, or /regex/.
+    Names, hostnames, project names — anything that must never appear in an exported transcript."""
+    pats: list[re.Pattern] = []
+    if not PRIVATE_FILE.exists():
+        return pats
+    for line in PRIVATE_FILE.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if len(line) > 2 and line.startswith("/") and line.endswith("/"):
+            pats.append(re.compile(line[1:-1], re.IGNORECASE))
+        else:
+            pats.append(re.compile(re.escape(line), re.IGNORECASE))
+    return pats
+
+
+# Records that are harness state rather than conversation, and that carry injected files
+# (CLAUDE.md, memories, skill bodies) verbatim. Dropped from the export.
+DROP_RECORD_TYPES = {"attachment"}
+
+
+def strip_attachments(raw: str) -> str:
+    kept = []
+    for line in raw.splitlines(keepends=True):
+        try:
+            if json.loads(line).get("type") in DROP_RECORD_TYPES:
+                continue
+        except (json.JSONDecodeError, AttributeError):
+            pass
+        kept.append(line)
+    return "".join(kept)
+
+
+def scrub_records(raw: str) -> tuple[str, int]:
+    """Scrub a JSONL transcript one record at a time, so a pattern can never span two
+    records and corrupt the file (a stray tag in a code snippet would otherwise do that)."""
+    out, hits = [], 0
+    for line in raw.splitlines(keepends=True):
+        t, n = scrub(line, jsonl=True)
+        if line.strip():
+            try:
+                json.loads(t)
+            except json.JSONDecodeError:
+                # A pattern damaged the record. Keep the file valid: drop the record's
+                # content rather than ship a broken line or an unscrubbed one.
+                t = json.dumps({"type": "redacted", "reason": "record could not be scrubbed safely"}) + "\n"
+                hits += 1
+        out.append(t)
+        hits += n
+    return "".join(out), hits
+
+
+def scrub(text: str, jsonl: bool = False) -> tuple[str, int]:
+    """Redact one piece of text. With jsonl=True the text is a single JSON record and no
+    pattern may cross a string boundary, so the result still parses."""
     hits = 0
+    text, n = (SYSTEM_REMINDER_JSON_RE if jsonl else SYSTEM_REMINDER_RE).subn("[injected context removed]", text)
+    hits += n
+    text, n = HOOK_OUTPUT_RE.subn("[hook output removed]", text)
+    hits += n
     for pat in SECRET_PATTERNS:
         text, n = pat.subn("[REDACTED]", text)
+        hits += n
+    text, n = EMAIL_RE.subn("[EMAIL]", text)
+    hits += n
+    for pat in private_patterns():
+        text, n = pat.subn("[PRIVATE]", text)
         hits += n
     return text, hits
 
@@ -588,7 +670,7 @@ def export_session(info: dict, root: Path, note: str = "") -> dict:
     dest_dir = root / SESSIONS_DIRNAME / info["agent"]
     dest_dir.mkdir(parents=True, exist_ok=True)
     base = f"{day}-{info['id'][:8]}"
-    raw, hits = scrub(src.read_text(errors="replace"))
+    raw, hits = scrub_records(strip_attachments(src.read_text(errors="replace")))
     (dest_dir / f"{base}.jsonl").write_text(raw)
     md_body = render_claude(src) if info["agent"] == "claude" else render_codex(src)
     md_body, hits2 = scrub(md_body)
@@ -909,6 +991,7 @@ def cmd_sessions(args: argparse.Namespace) -> None:
         for r in recs:
             print(f"exported {r['agent']} {r['id'][:8]}  {r['title'] or '(untitled)'}" + (f"  [{r['redacted']} redacted]" if r["redacted"] else ""))
         print(f"\n{root / SESSIONS_DIRNAME}/INDEX.md updated")
+    print(f"review before pushing a public repo: `grep -rn -i '<your name>' {root / SESSIONS_DIRNAME}` — add terms to {PRIVATE_FILE}")
 
 
 def cmd_close(args: argparse.Namespace) -> None:
@@ -917,7 +1000,9 @@ def cmd_close(args: argparse.Namespace) -> None:
     root = git_root(cwd)
     dry = args.dry_run
     state_text = _read_doc(args.state, args.state_stdin, "state") if (args.state or args.state_stdin) else ""
-    cur = current_claude_session(cwd, cfg)
+    cur = find_claude_session_by_id(args.session, cfg) if args.session else current_claude_session(cwd, cfg)
+    if args.session and not cur:
+        die(f"no Claude transcript found for session {args.session}")
 
     print(f"close:    {tilde(str(root or cwd))}")
     print(f"session:  {cur['id'][:8] + ' — ' + cur['title'] if cur else '(no Claude transcript found for this directory)'}")
@@ -961,7 +1046,7 @@ def cmd_close(args: argparse.Namespace) -> None:
               exported=[r["id"] for r in exported], state=bool(state_text))
 
     if cur:
-        print(f"resume:   cd {shlex.quote(str(root or cwd))} && claude --resume {cur['id']}")
+        print(f"resume:   {_resume_cmd(cur, None)}")
     if args.keep_open:
         print("window:   left open (--keep-open)")
     else:
@@ -1208,12 +1293,27 @@ def cmd_overview(args: argparse.Namespace) -> None:
                 print(f"  {'STATE.md' if (p / 'STATE.md').exists() else '   -    '}  {'FORK.md' if (p / 'FORK.md').exists() else '   -   '}  {d}")
 
 
-def _resume_cmd(s: dict) -> str:
+def _resume_cmd(s: dict, here: Path | None = None) -> str:
+    """Claude and Codex look sessions up per directory, so resume from the session's own cwd."""
+    cd = ""
+    if s.get("cwd") and (here is None or Path(s["cwd"]).resolve() != here.resolve()):
+        cd = f"cd {shlex.quote(s['cwd'])} && "
     if s["agent"] == "claude":
-        return f"claude --resume {s['id']}"
+        return f"{cd}claude --resume {s['id']}"
     if s["agent"] == "codex":
-        return f"codex resume {s['id']}"
+        return f"{cd}codex resume {s['id']}"
     return ""
+
+
+def find_claude_session_by_id(prefix: str, cfg: dict) -> dict | None:
+    """Locate a Claude transcript by id prefix across every project directory."""
+    projects = Path(cfg["claude_projects"]).expanduser()
+    if not projects.exists():
+        return None
+    for f in projects.glob(f"*/{prefix}*.jsonl"):
+        info = claude_session_info(f)
+        if info:
+            return info
 
 
 def _section(text: str, heading: str, max_lines: int = 12) -> str:
@@ -1265,7 +1365,7 @@ def cmd_here(args: argparse.Namespace) -> None:
             when = dt.datetime.fromtimestamp(s["mtime"]).strftime("%Y-%m-%d %H:%M")
             tag = " (this session)" if cur and s["id"] == cur["id"] else ""
             lines.append(f"  {when}  {s['agent']:<6} {s['title'] or '(untitled)'}{tag}")
-            lines.append(f"{'':22}{_resume_cmd(s)}")
+            lines.append(f"{'':22}{_resume_cmd(s, root)}")
     if args.hook:
         lines.append("</forkcode-here>")
     print("\n".join(lines))
@@ -1364,6 +1464,8 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("close", help="wrap this window up: STATE.md, transcripts, commit, push, archive, close")
     p.add_argument("--state", help="path to the STATE.md text the agent wrote")
     p.add_argument("--state-stdin", action="store_true")
+    p.add_argument("--session", help="Claude session id (prefix) to close; use when the conversation ran in a "
+                                     "different directory than the repo. Default: newest session for this directory")
     p.add_argument("--sessions", choices=["current", "all", "none"], default="current",
                    help="which transcripts to export into .sessions/ (default: the current one)")
     p.add_argument("--no-push", action="store_true")

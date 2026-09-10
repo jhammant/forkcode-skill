@@ -337,3 +337,47 @@ def test_config_set_and_list(env, tmp_path):
     p = fk(["config", "set", "bogus", "1"], cwd=tmp_path, env=env, check=False)
     assert p.returncode == 1
     assert "no forkcode events yet" in fk(["list"], cwd=tmp_path, env=env).stdout
+
+
+def test_scrub_removes_injected_context_emails_and_private_terms(env, tmp_path):
+    (tmp_path / "cfg" / "private.txt").write_text("SecretProject\n/acme[ -]?corp/\n")
+    src = tmp_path / "t.jsonl"
+    src.write_text(json.dumps({"type": "user", "sessionId": "55555555-a", "cwd": str(tmp_path), "timestamp": "2026-09-10T10:00:00Z",
+        "message": {"role": "user", "content": "mail me at jon@example.com <system-reminder>my CLAUDE.md says x</system-reminder> about SecretProject and Acme Corp\n\nSessionStart:startup hook success: quota is 40%"}}) + "\n"
+        + json.dumps({"type": "attachment", "attachment": {"type": "instructions", "content": "# My private CLAUDE.md"}}) + "\n")
+    out = fk(["sessions", "render", str(src)], cwd=tmp_path, env=env).stdout      # render is unscrubbed on purpose
+    assert "SecretProject" in out
+    d = tmp_path / "claude-projects" / (str(tmp_path).replace("/", "-").replace(".", "-"))
+    d.mkdir(parents=True)
+    src.rename(d / "55555555-aaaa-bbbb-cccc-000000000000.jsonl")
+    fk(["sessions", "export", "--id", "5555"], cwd=tmp_path, env=env)
+    raw = next((tmp_path / ".sessions" / "claude").glob("*.jsonl")).read_text()
+    for leaked in ("CLAUDE.md", "jon@example.com", "SecretProject", "Acme Corp", "quota is 40%", "attachment"):
+        assert leaked not in raw
+    assert "[injected context removed]" in raw and "[EMAIL]" in raw and raw.count("[PRIVATE]") == 2
+    assert "[hook output removed]" in raw and "mail me at" in raw
+
+
+def test_scrub_keeps_jsonl_valid(env, tmp_path):
+    """Escaped newlines before an address, decorators, and a reminder tag inside a code
+    snippet must not corrupt records."""
+    d = tmp_path / "claude-projects" / (str(tmp_path).replace("/", "-").replace(".", "-"))
+    d.mkdir(parents=True)
+    recs = [
+        {"type": "user", "sessionId": "66666666-a", "cwd": str(tmp_path), "timestamp": "2026-09-10T10:00:00Z",
+         "message": {"role": "user", "content": "config:\njon@example.com\n@pytest.fixture\ndef env(): pass"}},
+        {"type": "assistant", "sessionId": "66666666-a", "cwd": str(tmp_path), "timestamp": "2026-09-10T10:00:01Z",
+         "message": {"role": "assistant", "content": [
+             {"type": "text", "text": 'code: text.startswith("<system-reminder>")'},
+             {"type": "text", "text": "and later a real <system-reminder>secret</system-reminder> block"}]}},
+    ]
+    (d / "66666666-aaaa-bbbb-cccc-000000000000.jsonl").write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+    fk(["sessions", "export", "--id", "6666"], cwd=tmp_path, env=env)
+    raw = next((tmp_path / ".sessions" / "claude").glob("*.jsonl")).read_text()
+    parsed = [json.loads(l) for l in raw.splitlines() if l.strip()]
+    assert len(parsed) == 2 and all(r["type"] in ("user", "assistant") for r in parsed)
+    user_text = parsed[0]["message"]["content"]
+    assert "jon@example.com" not in user_text and "[EMAIL]" in user_text and "@pytest.fixture" in user_text
+    blocks = parsed[1]["message"]["content"]
+    assert blocks[0]["text"] == 'code: text.startswith("<system-reminder>")'      # a lone tag in code is left alone
+    assert "secret" not in blocks[1]["text"] and "[injected context removed]" in blocks[1]["text"]
