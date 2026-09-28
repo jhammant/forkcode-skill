@@ -989,6 +989,8 @@ def cmd_create(args: argparse.Namespace) -> None:
             repo_url = f"https://github.com/{org}/{args.name}"
             print(f"github:   {repo_url}")
 
+    if (target / ".git").is_dir():   # a new repo gets its own board; a worktree fork stays on its origin's
+        board("project", str(target))
     log_event("fork", name=args.name, path=str(target), origin=str(origin_root), repo=repo_url, branch=branch,
               files=moved, mode=mode, layout=layout, agent=agent, session=birth["id"] if birth else "")
 
@@ -1051,6 +1053,23 @@ def cmd_sessions(args: argparse.Namespace) -> None:
     print(f"review before pushing a public repo: `grep -rn -i '<your name>' {root / SESSIONS_DIRNAME}` — add terms to {PRIVATE_FILE}")
 
 
+def board(*args: str) -> None:
+    """Keep the project's board current via `bt` (the home BugTrack). Optional: absent or failing, it only says so."""
+    if not have("bt"):
+        return
+    p = run(["bt", *args], check=False)
+    out = (p.stdout if p.returncode == 0 else p.stderr).strip()
+    if args[0] == "sync-state" and p.returncode == 0:
+        try:
+            r = json.loads(out)
+            out = r.get("skipped") or (f"{r['project']}: {len(r['filed'])} next step(s) filed, "
+                                       f"{len(r['already_on_board'])} already on the board, "
+                                       f"{len(r['flagged_dropped'])} flagged as dropped")
+        except (json.JSONDecodeError, KeyError):
+            pass
+    print("board:    " + (out.splitlines()[-1] if out else "no output") + ("" if p.returncode == 0 else " (bt failed)"))
+
+
 def cmd_close(args: argparse.Namespace) -> None:
     cfg = load_config()
     cwd = Path.cwd()
@@ -1072,6 +1091,7 @@ def cmd_close(args: argparse.Namespace) -> None:
         if state_text:
             (root / "STATE.md").write_text(state_text.rstrip() + f"\n\n---\n_Updated by `forkcode close` on {now_iso()}_\n")
             print("state:    STATE.md written")
+            board("sync-state", str(root))   # next steps become tickets on the project's board
         if args.sessions != "none":
             infos = find_sessions(root, cfg) if args.sessions == "all" else ([cur] if cur else [])
             exported = export_sessions(root, infos, note="closed here")

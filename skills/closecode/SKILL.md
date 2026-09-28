@@ -86,6 +86,11 @@ way. Run it as part of every close; report what it pushed.
 $FORKCODE close --state /path/STATE.md --keep-open     # STATE.md, export, commit, push, archive
 ```
 
+`close` also runs `bt sync-state` when `bt` is installed: each "Next steps" item becomes a
+ticket on the project's board (home BugTrack, area = project slug), already-filed steps are
+skipped, and tickets whose step has left STATE.md are labelled `state-md-dropped` for Jon to
+close. The `board:` line says what it did; mention it in the final message.
+
 Then write the final message, three or four lines: what was saved, the resume
 command the script printed, and the repo URL. Then, as the very last action:
 
