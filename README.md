@@ -12,11 +12,12 @@ conversations as assets that live in the repo next to the code they produced.
 
 ![forkcode: fork a tangent into a worktree, resume it with `forkcode here`, merge it back](docs/forkcode.gif)
 
-Three Claude Code skills and one dependency-free Python script:
+Four Claude Code skills and one dependency-free Python script:
 
 | skill | what it does |
 |---|---|
 | `/forkcode` | Move the tangent into its own directory, git repo or worktree, GitHub repo if wanted, with a `FORK.md` handoff and the birth transcript. Opens a new Claude / Codex / Kimi session on it. |
+| `/forkcodex` | The same fork, but the new window is Codex: sandboxed to the fork's directory, on a quota pool of its own. Adds the judgement Codex needs — when to hand work over, a handoff self-contained enough for an agent that cannot see the conversation, and an explicit reasoning effort. |
 | `/closecode` | Wrap this window up: `STATE.md`, transcript exported into `.sessions/`, ideas drafted into [weave](https://github.com/jhammant/weave), commit, push, session archived, tab closed. `/closecode all` shows what every open window is doing. |
 | `/mergecode` | Fold a fork back into its origin, keeping git history (`git subtree`) and its conversations. Worktree forks merge as branches. |
 
@@ -32,9 +33,9 @@ flowchart LR
 ## Install
 
 ```bash
-git clone https://github.com/jhammant/forkcode-skill.git ~/dev/forkcode-skill
-~/dev/forkcode-skill/install.sh            # symlinks the skills, puts `forkcode` on PATH
-~/dev/forkcode-skill/install.sh --hook     # also: every new Claude session starts with `forkcode here`
+git clone https://github.com/jhammant/forkcode-skill.git ~/dev/skills/forkcode-skill
+~/dev/skills/forkcode-skill/install.sh            # symlinks the skills, puts `forkcode` on PATH
+~/dev/skills/forkcode-skill/install.sh --hook     # also: every new Claude session starts with `forkcode here`
 ```
 
 Requirements: Python 3.9+, git, [`gh`](https://cli.github.com) for creating GitHub
@@ -48,6 +49,7 @@ Inside a Claude Code session:
 
 ```text
 /forkcode            fork the second thing out (it asks name, repo-or-worktree, visibility, agent)
+/forkcodex           the same fork, handed to Codex (it asks name, repo-or-worktree, visibility, effort)
 /closecode           wrap this window up and close it
 /closecode all       what is every open window doing?
 /mergecode           merge a fork back into this repo
@@ -74,7 +76,7 @@ Real output from this repository, which was itself forked out of a session in
 `~/dev/skills` with `/forkcode`:
 
 ```text
-here: ~/dev/forkcode-skill
+here: ~/dev/skills/forkcode-skill
 
 FORK.md: forkcode-skill — fork, close and merge Claude Code work without losing the conversation
   1. Run `./install.sh --hook` if not already done, open a new Claude session somewhere with

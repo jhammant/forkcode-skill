@@ -46,7 +46,7 @@ all in temp dirs; no GitHub or window calls).
 
 - Script, three skills, README (problem-first, mermaid flow), install.sh, LICENSE, tests:
   all written and the suite passes locally.
-- Verified by hand: `forkcode here` on `~/dev/recos` in 0.15s, Codex titles parsed from
+- Verified by hand: `forkcode here` on `~/dev/recos/recos` in 0.15s, Codex titles parsed from
   `response_item` user messages, hook mode silent in an empty directory.
 - Not yet exercised for real: `merge --archive-repo`, Terminal.app (only iTerm2 was
   used), Kimi launch (kimi has no opening-prompt flag, so it is started bare).

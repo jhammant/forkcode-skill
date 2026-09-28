@@ -58,10 +58,27 @@ design idea (0–3, be picky) as a catalog idea the way the `/weave` command doe
 ### 3. Transcript policy
 
 The transcript is exported into `.sessions/` (raw `.jsonl` plus a readable `.md`,
-common secret shapes redacted). If the repo is public (`gh repo view --json visibility`),
-ask once: commit the transcript, or keep it local (`--sessions none`, or add
-`.sessions/` to `.gitignore`). Private or local repos: export by default.
+common secret shapes redacted).
+
+**Never commit transcripts to a public repo. This is not a question to ask.**
+Check `gh repo view --json visibility`; if the repo is PUBLIC, add `.sessions/`
+to `.gitignore` (committing the .gitignore line, not the transcripts) and export
+locally. Redaction catches common secret shapes, not everything a session says —
+unreleased drafts, third-party names, internal reasoning — and a public repo is
+forever. Private or local repos: export and commit by default.
+
 `--sessions all` also exports every earlier Claude and Codex session for this repo.
+
+**Backup.** Local export is lost with the machine, so transcripts are mirrored to
+a private store instead of the project repo:
+
+```bash
+~/.claude/skills/closecode/scripts/backup-sessions        # mirror + push
+~/.claude/skills/closecode/scripts/backup-sessions --status
+```
+
+It syncs `~/.claude/projects` into a private git repo, scrubbing secrets on the
+way. Run it as part of every close; report what it pushed.
 
 ### 4. Close
 

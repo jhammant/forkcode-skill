@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Symlink the three skills into ~/.claude/skills, put `forkcode` on PATH,
+# Symlink the skills into ~/.claude/skills, put `forkcode` on PATH,
 # and optionally install the SessionStart hook.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILLS="${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}"
 BIN="${FORKCODE_BIN_DIR:-$HOME/.local/bin}"
 mkdir -p "$SKILLS" "$BIN"
-for s in forkcode closecode mergecode; do
+for s in forkcode forkcodex closecode mergecode; do
   if [ -e "$SKILLS/$s" ] && [ ! -L "$SKILLS/$s" ]; then
     echo "skip: $SKILLS/$s exists and is not a symlink"
   else

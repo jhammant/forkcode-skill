@@ -58,8 +58,14 @@ DEFAULTS = {
 
 # How each agent is started with an opening prompt. {prompt} is shell-quoted.
 AGENT_COMMANDS = {
-    "claude": "claude {prompt}",
-    "codex": "codex {prompt}",
+    # Jon, 11 Sep 2026: forks run unattended alongside the origin, so they skip permission
+    # prompts by default; override with --agent-cmd 'claude {prompt}' for a supervised fork.
+    "claude": "claude --dangerously-skip-permissions {prompt}",
+    # Codex takes the opening prompt as a positional argument. The sandbox is pinned rather
+    # than inherited: a fork runs in a window nobody is watching, and workspace-write keeps it
+    # inside its own directory. Reasoning effort still comes from ~/.codex/config.toml, which
+    # is usually pinned high — /forkcodex passes an explicit one with --agent-cmd.
+    "codex": "codex --sandbox workspace-write {prompt}",
     "kimi": "kimi",             # no interactive opening-prompt flag; FORK.md is the prompt
     "none": "",
 }
@@ -221,7 +227,10 @@ ITERM_WINDOW = '''
 tell application "iTerm2"
     activate
     set w to (create window with default profile)
-    tell current session of w to write text "%s"
+    tell current session of w
+        set name to "%(title)s"
+        write text "%(cmd)s"
+    end tell
 end tell
 '''
 
@@ -230,7 +239,10 @@ tell application "iTerm2"
     activate
     tell current window
         set t to (create tab with default profile)
-        tell current session of t to write text "%s"
+        tell current session of t
+            set name to "%(title)s"
+            write text "%(cmd)s"
+        end tell
     end tell
 end tell
 '''
@@ -238,7 +250,8 @@ end tell
 TERMINAL_WINDOW = '''
 tell application "Terminal"
     activate
-    do script "%s"
+    set w to do script "%(cmd)s"
+    set custom title of (first window whose tabs contains w) to "%(title)s"
 end tell
 '''
 
@@ -283,17 +296,21 @@ def terminal_app() -> str | None:
     return None
 
 
-def open_terminal(command: str, mode: str, dry_run: bool = False) -> str:
+def open_terminal(command: str, mode: str, dry_run: bool = False, title: str = "") -> str:
     """Open `command` in a new terminal window/tab. Returns what happened.
-    Falls back to printing the command if no scriptable terminal is available."""
+    Falls back to printing the command if no scriptable terminal is available.
+
+    `title` names the window. Without it a forked session is a nameless window among
+    a dozen others, which is the first thing you lose when you fork more than once."""
     term = terminal_app()
     if mode == "print" or term is None:
         print("\nRun this to start the new session:\n\n    " + command + "\n")
         return "printed"
+    fields = {"cmd": as_str(command), "title": as_str(title or "fork")}
     if term == "iTerm2":
-        script = (ITERM_TAB if mode == "tab" else ITERM_WINDOW) % as_str(command)
+        script = (ITERM_TAB if mode == "tab" else ITERM_WINDOW) % fields
     else:
-        script = TERMINAL_WINDOW % as_str(command)
+        script = TERMINAL_WINDOW % fields
     if dry_run:
         print(f"[dry-run] would run osascript against {term}:\n{script}")
         return "dry-run"
@@ -857,7 +874,7 @@ def cmd_create(args: argparse.Namespace) -> None:
     print(f"launch:   {agent} in a new {launch}")
     if dry:
         print("\n[dry-run] nothing done")
-        open_terminal(f"cd {shlex.quote(str(target))} && {agent_command(agent, args.agent_cmd, OPENING_PROMPT)}", launch, dry_run=True)
+        open_terminal(f"cd {shlex.quote(str(target))} && {agent_command(agent, args.agent_cmd, OPENING_PROMPT)}", launch, dry_run=True, title=args.name)
         return
 
     # 1. directory + git
@@ -899,6 +916,38 @@ def cmd_create(args: argparse.Namespace) -> None:
         + (f"- Files {mode}d here: " + ", ".join(f"`{m}`" for m in moved) + "\n" if moved else "- No files were moved; this fork started from the spec alone.\n")
     )
     (target / "FORK.md").write_text(spec_text.rstrip() + provenance)
+
+    # FORK.md is the immutable handoff: why this exists and what was true at the split.
+    # It is not where the new session records what it then did. Without a living note
+    # the next window has to re-read the whole transcript to find out where things got to,
+    # which is the thing forking was supposed to avoid.
+    if not (target / "STATE.md").exists():
+        (target / "STATE.md").write_text(
+            f"# {args.name} — current state\n\n"
+            "_Living note. FORK.md says why this exists and what was true when it split; "
+            "this says where it has got to. Update it as you go, and `forkcode close --state "
+            "STATE.md` folds it into the wrap-up._\n\n"
+            "## Now\n\nJust forked. Nothing done yet beyond what FORK.md records.\n\n"
+            "## Done\n\n_(append as you go: what changed, what was verified, what the test run said)_\n\n"
+            "## Next\n\nSee **Next steps** in FORK.md.\n\n"
+            "## Blocked or waiting on a decision\n\n_(anything needing the user)_\n\n"
+            "## Verified\n\n_(commands actually run and their results — not intentions)_\n")
+
+    # Conventions do not travel with the files, so a fork quietly loses the rules the
+    # origin worked under. Carry them explicitly rather than hoping they are remembered.
+    conv = []
+    for name in ("CLAUDE.md", "AGENTS.md", "CONVENTIONS.md"):
+        src = origin_root / name
+        if src.is_file():
+            try:
+                conv.append(f"## From the origin's `{name}`\n\n" + src.read_text().strip() + "\n")
+            except OSError:
+                pass
+    if conv and not (target / "CONVENTIONS.md").exists():
+        (target / "CONVENTIONS.md").write_text(
+            f"# Conventions carried from {tilde(str(origin_root))}\n\n"
+            "_Copied at fork time so the rules travel with the work. If the origin's change, "
+            "these do not follow automatically._\n\n" + "\n---\n\n".join(conv))
     if layout != "worktree":
         if not (target / ".gitignore").exists():
             (target / ".gitignore").write_text(GITIGNORE)
@@ -906,7 +955,12 @@ def cmd_create(args: argparse.Namespace) -> None:
             (target / "LICENSE").write_text(MIT.format(year=dt.date.today().year, name=git_identity()))
         if not (target / "README.md").exists():
             first_line = next((l.lstrip("# ").strip() for l in spec_text.splitlines() if l.strip()), args.name)
-            (target / "README.md").write_text(f"# {args.name}\n\n{first_line}\n\nSee `FORK.md` for the origin and current state of this project.\n")
+            (target / "README.md").write_text(
+                f"# {args.name}\n\n{first_line}\n\n"
+                "- `FORK.md` — why this exists, what was true when it split, next steps\n"
+                "- `STATE.md` — where it has got to since (keep this current)\n"
+                "- `CONVENTIONS.md` — the rules carried from the origin project, if any\n"
+                "- `.sessions/` — the conversation that produced it\n")
     exported = export_sessions(target, [birth], note="origin session this fork was split from") if birth else []
     if exported and exported[0]["redacted"]:
         print(f"session:  exported with {exported[0]['redacted']} secret-looking string(s) redacted")
@@ -945,11 +999,14 @@ def cmd_create(args: argparse.Namespace) -> None:
     if args.no_launch:
         print(f"\nnot launching (--no-launch). To start:\n\n    {cmd}\n")
     else:
-        result = open_terminal(cmd, launch)
+        result = open_terminal(cmd, launch, title=args.name)
         print(f"launch:   {result}")
         if agent == "kimi" and result != "printed":
             print("          kimi has no opening-prompt flag — tell it: 'read FORK.md and continue from Next steps'")
-    print(f"\ndone. FORK.md is in {tilde(str(target))}")
+        if agent == "codex" and not args.agent_cmd:
+            print("          codex inherits model_reasoning_effort from ~/.codex/config.toml; pin it with")
+            print("          --agent-cmd 'codex --sandbox workspace-write -c model_reasoning_effort=medium {prompt}'")
+    print(f"\ndone. FORK.md, STATE.md and the handoff set are in {tilde(str(target))}")
 
 
 def cmd_sessions(args: argparse.Namespace) -> None:

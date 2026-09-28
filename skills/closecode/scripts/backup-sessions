@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""backup-sessions — mirror Claude/Codex transcripts to a PRIVATE git repo.
+
+Transcripts are the memory /closecode relies on, and they live in one place on
+one machine (~/.claude/projects). That is fine until the machine is gone.
+
+They must never go into a project repo that is public, so they go somewhere of
+their own: a private GitHub repo, one commit per run, restorable with a clone.
+
+    backup-sessions                 # sync, commit, push
+    backup-sessions --status        # what would be sent, and how big
+    backup-sessions --restore DIR   # clone the backup into DIR
+    backup-sessions --reinstall     # expand it back into ~/.claude/projects
+
+A restore is two steps because they answer different questions: --restore fetches
+the archive so you can look at it, --reinstall puts transcripts back where Claude
+Code reads them. Existing local transcripts are never overwritten without --force,
+since the usual restore is onto a machine that still has some history of its own.
+
+Secrets are scrubbed on the way in. Raw session files are NOT redacted by
+Claude Code itself, so this is the only pass that happens — it catches common
+shapes (keys, tokens, bearer headers, private-key blocks), not everything.
+The destination is private for that reason, and the scrub is a second line of
+defence rather than the first.
+"""
+from __future__ import annotations
+import argparse, gzip, os, re, subprocess, sys
+import pathlib
+from pathlib import Path
+
+HOME = Path.home()
+SOURCES = {
+    "claude": HOME / ".claude" / "projects",
+    "codex": HOME / ".codex" / "sessions",
+}
+STORE = HOME / ".claude" / "session-backup"
+REPO_NAME = os.environ.get("SESSION_BACKUP_REPO", "claude-transcript-archive")
+
+# Common secret shapes. Deliberately broad: a false positive costs a redacted
+# string in a backup, a false negative puts a live key in a git history.
+PATTERNS = [
+    (re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,}"), "sk-ant-REDACTED"),
+    (re.compile(r"sk-[A-Za-z0-9]{32,}"), "sk-REDACTED"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), "gh-REDACTED"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "github_pat_REDACTED"),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "AKIA-REDACTED"),
+    (re.compile(r"ya29\.[A-Za-z0-9_\-]{20,}"), "ya29-REDACTED"),
+    (re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}"), "xox-REDACTED"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+                re.S), "-----PRIVATE KEY REDACTED-----"),
+    (re.compile(r"(?i)\b(authorization|bearer)\b\s*[:=]\s*['\"]?[A-Za-z0-9._\-]{20,}"),
+     r"\1: REDACTED"),
+]
+
+
+def run(cmd, cwd=None, check=True, quiet=False):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if check and r.returncode:
+        if not quiet:
+            sys.stderr.write(r.stderr or r.stdout)
+        raise SystemExit(f"failed: {' '.join(cmd)}")
+    return r
+
+
+def scrub(text: str) -> tuple[str, int]:
+    n = 0
+    for rx, repl in PATTERNS:
+        text, k = rx.subn(repl, text)
+        n += k
+    return text, n
+
+
+def sources(which: set[str]) -> list[tuple[str, Path]]:
+    return [(k, p) for k, p in SOURCES.items() if p.exists() and k in which]
+
+
+def sync(which: set[str]) -> tuple[int, int, int]:
+    """Copy changed transcripts into the store, scrubbed and gzipped.
+
+    Transcripts are ~4GB raw across both agents, which is no shape for a git
+    repo. JSONL gzips roughly 10:1 and these files are effectively write-once,
+    so storing them compressed costs little and keeps the archive pushable.
+    """
+    new = skipped = red = 0
+    for agent, root in sources(which):
+        for src in root.rglob("*.jsonl"):
+            rel = src.relative_to(root)
+            dst = STORE / agent / rel.with_suffix(".jsonl.gz")
+            # mtime+size is enough to skip unchanged files; transcripts are append-only
+            if dst.exists() and dst.stat().st_size and \
+               abs(dst.stat().st_mtime - src.stat().st_mtime) < 1:
+                skipped += 1
+                continue
+            try:
+                raw = src.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            clean, k = scrub(raw)
+            red += k
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            with gzip.open(dst, "wt", encoding="utf-8", compresslevel=6) as fh:
+                fh.write(clean)
+            os.utime(dst, (src.stat().st_atime, src.stat().st_mtime))
+            new += 1
+    return new, skipped, red
+
+
+def ensure_repo() -> str | None:
+    STORE.mkdir(parents=True, exist_ok=True)
+    if not (STORE / ".git").exists():
+        run(["git", "init", "-q"], cwd=STORE)
+        run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=STORE, check=False)
+        (STORE / ".gitattributes").write_text("*.jsonl -diff\n")
+        (STORE / "README.md").write_text(
+            "# Claude/Codex transcript archive\n\n"
+            "**Private. Never make this repo public.**\n\n"
+            "Mirror of `~/.claude/projects` and `~/.codex/sessions`, scrubbed of common\n"
+            "secret shapes. Written by `closecode/scripts/backup-sessions`.\n\n"
+            "Restore with:\n\n    backup-sessions --restore ~/restored-sessions\n")
+    r = run(["git", "remote", "get-url", "origin"], cwd=STORE, check=False, quiet=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def status(which: set[str]):
+    tot = files = 0
+    for agent, root in sources(which):
+        fs = list(root.rglob("*.jsonl"))
+        sz = sum(f.stat().st_size for f in fs)
+        files += len(fs); tot += sz
+        print(f"  {agent:<8}{len(fs):>6} transcripts  {sz/1e6:>8.1f} MB   {root}")
+    print(f"  {'TOTAL':<8}{files:>6} transcripts  {tot/1e6:>8.1f} MB raw"
+          f"  (~{tot/1e7:.0f} MB gzipped)")
+    remote = ensure_repo()
+    print(f"\n  store : {STORE}")
+    print(f"  remote: {remote or '(none yet — run backup-sessions to create it)'}")
+    if (STORE / ".git").exists():
+        r = run(["git", "log", "-1", "--format=%h %ad %s", "--date=short"],
+                cwd=STORE, check=False, quiet=True)
+        if r.returncode == 0 and r.stdout.strip():
+            print(f"  last  : {r.stdout.strip()}")
+
+
+def restore(dest: str):
+    """Clone the archive somewhere for inspection."""
+    remote = ensure_repo()
+    if not remote:
+        raise SystemExit("no remote configured; nothing to restore from")
+    run(["git", "clone", remote, dest])
+    n = len(list(pathlib.Path(dest).rglob("*.jsonl.gz")))
+    print(f"restored {n:,} transcripts to {dest}")
+    print(f"  put them back where Claude Code looks with:")
+    print(f"    backup-sessions --reinstall --from {dest}")
+
+
+def reinstall(src: str | None, project: str | None, force: bool):
+    """Decompress transcripts back into ~/.claude/projects so --resume finds them.
+
+    This is the step that makes a backup a restore. Claude Code reads plain
+    .jsonl from ~/.claude/projects/<slug>/; the archive holds them gzipped, so
+    they have to be expanded into place, not merely fetched.
+
+    An existing transcript is never overwritten without --force: the usual
+    reason to run this is a machine that has *some* history, and clobbering a
+    longer local transcript with a shorter backed-up one would lose work.
+    """
+    root = pathlib.Path(src).expanduser() if src else STORE
+    if not root.exists():
+        raise SystemExit(f"no archive at {root} — clone one with --restore first")
+    base = root / "claude" if (root / "claude").is_dir() else root
+    dest_root = SOURCES["claude"]
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    wrote = skipped = 0
+    for gz in sorted(base.rglob("*.jsonl.gz")):
+        rel = gz.relative_to(base)
+        if project and project not in str(rel.parent):
+            continue
+        dst = dest_root / rel.parent / rel.name[:-3]      # drop .gz
+        if dst.exists() and not force:
+            skipped += 1
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with gzip.open(gz, "rt", encoding="utf-8") as fh:
+            dst.write_text(fh.read(), encoding="utf-8")
+        os.utime(dst, (gz.stat().st_atime, gz.stat().st_mtime))
+        wrote += 1
+    print(f"reinstalled {wrote:,} transcripts into {dest_root}")
+    if skipped:
+        print(f"  {skipped:,} left alone (already present; --force to overwrite)")
+    print("  resume one with:  claude --resume <session-id>")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--restore", metavar="DIR",
+                    help="clone the archive to DIR for inspection")
+    ap.add_argument("--reinstall", action="store_true",
+                    help="expand transcripts back into ~/.claude/projects so "
+                         "claude --resume can find them")
+    ap.add_argument("--from", dest="src", metavar="DIR",
+                    help="archive to reinstall from (default: the local store)")
+    ap.add_argument("--project",
+                    help="only this project slug. Slugs begin with '-', which "
+                         "argparse reads as a flag, so use --project=-Users-you-dev-x")
+    ap.add_argument("--force", action="store_true",
+                    help="overwrite transcripts that already exist locally")
+    ap.add_argument("--no-push", action="store_true")
+    ap.add_argument("--create-remote", action="store_true",
+                    help="create the PRIVATE GitHub repo if it does not exist")
+    ap.add_argument("--include", default="claude",
+                    help="agents to back up: claude, codex, or claude,codex "
+                         "(default claude — codex sessions are ~3.5GB)")
+    a = ap.parse_args()
+
+    which = {x.strip() for x in a.include.split(',') if x.strip()}
+    if a.status:
+        return status(which)
+    if a.restore:
+        return restore(a.restore)
+    if a.reinstall:
+        return reinstall(a.src, a.project, a.force)
+
+    remote = ensure_repo()
+    new, skipped, red = sync(which)
+    print(f"synced {new:,} transcripts ({skipped:,} unchanged), {red:,} secrets redacted")
+
+    run(["git", "add", "-A"], cwd=STORE)
+    r = run(["git", "status", "--porcelain"], cwd=STORE, check=False)
+    if not r.stdout.strip():
+        print("nothing changed since the last backup")
+    else:
+        run(["git", "commit", "-q", "-m", f"backup: {new} transcripts updated"], cwd=STORE)
+        print("committed")
+
+    if not remote and a.create_remote:
+        run(["gh", "repo", "create", REPO_NAME, "--private", "--source", str(STORE),
+             "--remote", "origin", "--push"])
+        print(f"created PRIVATE repo {REPO_NAME} and pushed")
+        return
+    if not remote:
+        print(f"\n  No remote yet. This stays on this machine until you add one:")
+        print(f"    backup-sessions --create-remote     # creates PRIVATE {REPO_NAME}")
+        return
+    if not a.no_push:
+        run(["git", "push", "-q", "origin", "HEAD"], cwd=STORE, check=False)
+        print(f"pushed to {remote}")
+
+
+if __name__ == "__main__":
+    main()

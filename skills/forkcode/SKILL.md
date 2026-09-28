@@ -46,6 +46,9 @@ ones); `--copy` leaves the originals.
 - **Visibility**: public (MIT) / private / local only. Org defaults to the user's
   GitHub login; only ask about the org if they mentioned another one.
 - **Agent and window**: claude / codex / kimi, new window (default) or `--tab`.
+  Claude forks launch with `--dangerously-skip-permissions` (Jon's default: forks run unattended); pass `--agent-cmd 'claude {prompt}'` for a supervised one.
+  If the answer is codex, use `/forkcodex` instead: same fork, plus the sandbox, quota
+  and reasoning-effort judgement a Codex session needs.
 
 ## 4. Write the handoff (FORK.md)
 
