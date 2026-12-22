@@ -40,7 +40,7 @@ FORKCODE=~/.claude/skills/forkcode/scripts/forkcode
    the merge and prints the command to do it by hand.
 
    If the worktree has files the origin has no equal copy of (ignored ones, such as a local
-   database), its folder and branch stay where they are. The script names up to a dozen,
+   database, but not `node_modules`, `.venv` or caches), its folder and branch stay where they are. The script names up to a dozen,
    counts the rest, and prints the command that removes the folder. Give the user the names
    and that command. Don't run it unless they say so: it deletes those files. The dry run
    says beforehand what happens to the folder and the branch.

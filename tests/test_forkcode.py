@@ -1257,6 +1257,20 @@ def test_a_worktree_with_the_only_copy_of_a_file_stays(origin, spec, env, where)
     assert not wt.exists() and "feat/feature" not in git(origin, "branch")
 
 
+def test_folders_that_tools_rebuild_do_not_keep_a_worktree(origin, spec, env):
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    (origin / ".git" / "info").mkdir(exist_ok=True)
+    (origin / ".git" / "info" / "exclude").write_text("node_modules\n__pycache__\n.venv\n")
+    for path in ("web/node_modules/left-pad/index.js", "__pycache__/main.pyc", ".venv/bin/python"):
+        (wt / path).parent.mkdir(parents=True)
+        (wt / path).write_text("x")
+
+    out = fk(["merge", "--from", str(wt)], cwd=origin, env=env).stdout
+
+    assert not wt.exists() and "no copy of" not in out and "feat/feature" not in git(origin, "branch")
+
+
 def test_the_command_for_a_worktree_with_a_changed_note_works_too(origin, spec, env, shared):
     (origin / "STATE.md").write_text("# published by mistake\n")
     git(origin, "add", "STATE.md")

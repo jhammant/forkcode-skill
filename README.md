@@ -190,7 +190,8 @@ where the fork's version would be written.
 
 The worktree's folder and branch are then removed. If the folder has files the origin has no equal
 copy of, such as a local database that git ignores, the folder stays where it is. `merge` names them
-(a dozen at most, and a count) and prints the command that removes the folder. `merge --dry-run`
+(a dozen at most, and a count) and prints the command that removes the folder. Folders that tools
+fill again by themselves, such as `node_modules`, `.venv` and `__pycache__`, don't count. `merge --dry-run`
 says beforehand what happens to the folder and the branch. Use a worktree for a
 sub-feature of the same product. Use a new repo when the thing is independently useful or
 will be published.

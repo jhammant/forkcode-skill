@@ -118,6 +118,9 @@ build/
 scratchpads/
 """
 
+# Folders and files that tools fill again by themselves. A worktree is not kept for these.
+REBUILT = {"node_modules", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".DS_Store"}
+
 # Things that must never land in a committed transcript. Conservative on purpose:
 # a false positive costs a redacted token in a log, a false negative leaks a key.
 SECRET_PATTERNS = [
@@ -1670,7 +1673,8 @@ def _merge_worktree(root: Path, src: Path, branch: str, private: bool, seen: dic
     told = [] if private else told_by(root, ref, ["HEAD"])
     tracked = set(git_paths(src, "ls-files"))
     loose = [p for p in notes_in(src) if p not in tracked]          # notes in no commit: they would go with the folder
-    ignored = set(git_paths(src, "ls-files", "--others", "--ignored", "--exclude-standard")) - set(loose)   # in ignored folders too
+    ignored = {p for p in git_paths(src, "ls-files", "--others", "--ignored", "--exclude-standard")     # in ignored folders too
+               if not REBUILT & set(p.split("/"))} - set(loose)
     # Git keeps quiet about edits to files it was told to assume unchanged, or to skip.
     ignored |= {e[2:] for e in git_paths(src, "ls-files", "-v") if (e[0].islower() or e[0] == "S") and (src / e[2:]).exists()}
     only = sorted((p for p in ignored if not _same_file(src / p, root / p)), key=lambda p: (p.count("/"), p))
