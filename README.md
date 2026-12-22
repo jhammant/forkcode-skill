@@ -137,6 +137,9 @@ only you can read:
 git config --global --add forkcode.privateHosts my-server
 ```
 
+Give the `hostname` that `ssh -G` prints. An alias from `~/.ssh/config` doesn't count, because it
+can lead somewhere else for another user or port.
+
 If any remote is public, open to your whole organisation or can't be checked:
 
 - `FORK.md`, `STATE.md`, the carried conventions and the transcripts stay on your computer in
@@ -152,7 +155,12 @@ If any remote is public, open to your whole organisation or can't be checked:
   or another project.
 - `merge` leaves the fork's notes out, and the fork's name out of its commit message. If the fork's
   commits hold any notes, a worktree fork comes back as one commit and a separate repo is copied in
-  without its history. It refuses while a note is staged in the origin.
+  without its history. It refuses while a note is staged in the origin, or staged in the worktree in
+  another version than the one on disk.
+- `merge` of a separate repo also leaves out a `README.md` that repeats a line of the handoff (older
+  versions wrote the first one there) and links that lead out of the fork. It names what it left out.
+- `create` refuses to move a folder with links that lead out of it, or that have a full path, because
+  git would commit those paths. So does `--layout skill`, whoever can read it.
 
 forkcode can't check a server when git has an ssh command of its own (`core.sshCommand`,
 `GIT_SSH_COMMAND`), unless the address is a GitHub or GitLab one, or when `insteadOf` settings
@@ -177,10 +185,13 @@ other's files. The forked paths are removed from the origin branch until the mer
 so the origin session cannot keep editing them by accident. `forkcode merge` brings
 them back with a `--no-ff` merge, taking the fork's version of those paths, and files
 the fork's `FORK.md` and `STATE.md` under `.sessions/forks/<name>/` so the origin's
-own notes are never overwritten. The worktree's folder is then removed, along with files
-git ignores there, such as a local database. `merge` names the ones the origin doesn't
-have or has a different version of (a dozen at most, and a count), and `merge --dry-run` does
-so before anything happens. Use a worktree for a
+own notes are never overwritten. It refuses when a file that git doesn't track in the origin is
+where the fork's version would be written.
+
+The worktree's folder and branch are then removed. If the folder has files the origin has no equal
+copy of, such as a local database that git ignores, the folder stays where it is. `merge` names them
+(a dozen at most, and a count) and prints the command that removes the folder. `merge --dry-run`
+says beforehand what happens to the folder and the branch. Use a worktree for a
 sub-feature of the same product. Use a new repo when the thing is independently useful or
 will be published.
 

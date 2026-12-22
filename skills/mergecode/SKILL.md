@@ -23,7 +23,9 @@ FORKCODE=~/.claude/skills/forkcode/scripts/forkcode
 2. **Both sides clean.** Merge refuses if either repo has uncommitted changes, or if a
    worktree fork has files that are in no commit. Notes are the exception where they stay
    out of git: there a changed note doesn't stop the merge, but one that is staged in the
-   origin does. If the fork is dirty, suggest `/closecode` in its window, or commit it here.
+   origin does, and one staged in the worktree in another version than the one on disk.
+   Merge also refuses when a file git doesn't track in the origin is where the fork's
+   version would be written: that file is the user's, so ask before moving it. If the fork is dirty, suggest `/closecode` in its window, or commit it here.
 3. **Dry run, then confirm the destination.**
 
    ```bash
@@ -37,14 +39,18 @@ FORKCODE=~/.claude/skills/forkcode/scripts/forkcode
    `.sessions/forks/<name>/`; the origin keeps its own notes. Any other conflict aborts
    the merge and prints the command to do it by hand.
 
-   Files git ignores go when the worktree does. The dry run names up to a dozen that the
-   origin doesn't have or has a different version of, and counts the rest: show them to the
-   user before the real merge.
+   If the worktree has files the origin has no equal copy of (ignored ones, such as a local
+   database), its folder and branch stay where they are. The script names up to a dozen,
+   counts the rest, and prints the command that removes the folder. Give the user the names
+   and that command. Don't run it unless they say so: it deletes those files. The dry run
+   says beforehand what happens to the folder and the branch.
 
    If others can read the origin, the fork's notes are filed in the same place but not
    committed. If the fork's commits hold notes, a worktree fork comes back as one commit
    and its branch stays on this computer (the script prints how to delete it), and a repo
-   fork is copied in without its history.
+   fork is copied in without its history. A repo fork's `README.md` stays behind if it
+   repeats a line of the handoff, and so do links that lead out of the fork. The script
+   names them. If the README stayed behind, offer to write one from the code.
 4. **Repo forks**: `--archive-repo` archives the GitHub repository afterwards (read-only,
    still visible). Ask before using it. `--copy` merges without history if subtree is
    unavailable or unwanted. A copy takes only what git tracks in the fork, and the script
@@ -52,5 +58,6 @@ FORKCODE=~/.claude/skills/forkcode/scripts/forkcode
 5. **Tidy the origin.** Mention the merged component in the origin README or docs where
    it belongs, and note the merge in STATE.md if the origin keeps one.
 6. **Report**: what was merged, into which path, whether history was kept. A repo fork's
-   directory is untouched until the user deletes it. A worktree fork's directory is gone,
-   and so is its branch, unless the script said it is still there.
+   directory is untouched until the user deletes it. For a worktree fork, say whether the
+   folder and the branch are gone or still there, as the script printed it, with the files
+   that kept the folder and the command that removes it.

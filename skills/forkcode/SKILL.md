@@ -111,7 +111,8 @@ In a new public project, or a worktree of a repo others can read, `FORK.md`, `ST
 carried conventions and the transcript are not committed. They stay in `.sessions/`, which git
 ignores, and the opening prompt points there. A public project and `--layout skill` refuse
 notes given with `--file`. `--copy` leaves out links that lead out of the folder you copy, and
-lists them. The first push goes through the same check as `close`: if it prints `not pushed`,
+lists them. Without `--copy`, a public project, a skill, or a worktree of a repo others can read
+refuses a folder with such links. The first push goes through the same check as `close`: if it prints `not pushed`,
 pass the reason on. No README gets text from the handoff: write a real one from the code.
 
 ## 6. Report and carry on
@@ -119,5 +120,6 @@ pass the reason on. No README gets text from the handoff: write a real one from 
 Tell the user: where it went, the repo URL, that the new window is open, and that
 `.sessions/` holds the birth transcript. Then return to the original work in this
 window. The companion skills are `/closecode` (wrap a window up) and `/mergecode`
-(fold a fork back in). `forkcode here` in any directory shows what was being done
+(fold a fork back in; a worktree's folder stays if it has files the origin has no equal copy
+of). `forkcode here` in any directory shows what was being done
 there; `forkcode install-hook` makes every new session start with that.

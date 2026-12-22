@@ -149,6 +149,13 @@ def write_transcript(projects, cwd, sid, title, extra_text=""):
     return d / f"{sid}.jsonl"
 
 
+def write_codex_transcript(tmp_path, cwd, sid, title):
+    (tmp_path / "codex-sessions" / f"rollout-{sid}.jsonl").write_text("\n".join(json.dumps(l) for l in [
+        {"type": "session_meta", "payload": {"id": sid, "cwd": str(cwd.resolve()), "timestamp": "2026-09-10T10:00:00Z"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": title}]}},
+    ]) + "\n")
+
+
 # ------------------------------------------------------------------ create ---
 
 def test_create_moves_files_and_scaffolds(origin, spec, env, tmp_path):
@@ -239,6 +246,81 @@ def test_create_refuses_to_move_one_file_onto_another(origin, spec, env, tmp_pat
     assert all((origin / f).exists() for f in files) and not (tmp_path / "dev" / "x").exists()
 
 
+@pytest.fixture
+def mac(tmp_path):
+    """Skips where STATE.md and state.md are two files."""
+    if not (tmp_path / "HOME").exists():
+        pytest.skip("names differ by case here")
+
+
+@pytest.mark.parametrize("visibility", ["none", "public"])
+def test_a_document_called_fork_md_is_not_written_over(origin, spec, env, tmp_path, visibility):
+    (origin / "fork.md").write_text("# not the handoff\n")
+    if visibility == "public":                                      # there the handoff goes into .sessions/, so nothing is in its way
+        sh(["git", "init", "-q", "--bare", "-b", "main", env["REMOTE"]])
+
+    p = fk(["create", "--name", "x", "--spec", str(spec), "--file", "fork.md", "--visibility", visibility, "--no-launch"],
+           cwd=origin, env=env, check=False)
+
+    kept = origin if visibility == "none" else tmp_path / "dev" / "x"
+    assert (kept / "fork.md").read_text() == "# not the handoff\n"
+    assert ("handoff" in p.stderr and p.returncode == 1) is (visibility == "none")
+
+
+def test_a_handoff_in_a_folder_that_is_given_is_not_written_over(origin, spec, env, shared):
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+    (origin / ".sessions").mkdir()
+    (origin / ".sessions" / "FORK.md").write_text("# an earlier one\n")
+
+    p = fk(["create", "--name", "x", "--spec", str(spec), "--file", ".sessions", "--worktree", "--no-launch"],
+           cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and (origin / ".sessions" / "FORK.md").read_text() == "# an earlier one\n"
+
+
+@pytest.mark.parametrize("layout, files", [("project", ["Tangent", "tangent/thing.py"]), ("skill", ["tangent/a\u0301.md", "other/\u00c1.md"])])
+def test_names_are_compared_the_way_a_mac_does(origin, spec, env, tmp_path, mac, layout, files):
+    (origin / "other").mkdir()
+    for name in ("tangent/a\u0301.md", "other/\u00c1.md"):
+        (origin / name).write_text(f"{name}\n")
+
+    p = fk(["create", "--name", "x", "--spec", str(spec), "--layout", layout, *(a for f in files for a in ("--file", f)),
+            "--no-launch"], cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and p.stderr.startswith("forkcode: --file ")
+    assert all((origin / f).exists() for f in files) and not (tmp_path / "dev" / "x").exists()
+
+
+def test_a_note_given_in_another_spelling_is_not_published(origin, spec, env, tmp_path, mac):
+    (origin / "STATE.md").write_text("# private\n")
+
+    p = fk(["create", "--name", "x", "--spec", str(spec), "--file", "state.md", "--visibility", "public", "--no-launch"],
+           cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and "STATE.md" in os.listdir(origin) and not (tmp_path / "dev" / "x").exists()
+
+
+@pytest.mark.parametrize("given", [".", ".git"])
+def test_create_does_not_take_the_whole_repo(origin, spec, env, tmp_path, given):
+    p = fk(["create", "--name", "x", "--spec", str(spec), "--file", given, "--copy", "--no-launch"], cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and "whole repo" in p.stderr and not (tmp_path / "dev" / "x").exists()
+
+
+@pytest.mark.parametrize("on_disk", [None, "another version\n"])
+def test_create_does_not_lose_what_is_only_staged(origin, spec, env, tmp_path, on_disk):
+    new = origin / "tangent" / "new.py"
+    new.write_text("only staged\n")
+    git(origin, "add", "tangent")
+    new.write_text(on_disk) if on_disk else new.unlink()
+
+    p = fk(["create", "--name", "x", "--spec", str(spec), "--file", "tangent", "--no-launch"], cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and "tangent/new.py" in p.stderr
+    assert git(origin, "show", ":tangent/new.py") == "only staged" and (origin / "tangent" / "thing.py").exists()
+
+
 def test_create_exports_birth_session(origin, spec, env, tmp_path):
     write_transcript(tmp_path / "claude-projects", origin, "abcdef12-0000-0000-0000-000000000000",
                      "build the tangent", extra_text="token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456")
@@ -274,6 +356,34 @@ def test_sessions_list_export_and_here(origin, env, tmp_path):
     empty = tmp_path / "empty"
     empty.mkdir()
     assert fk(["here", "--hook"], cwd=empty, env=env).stdout == ""
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_a_title_is_scrubbed_like_the_rest(origin, env, tmp_path, agent):
+    (tmp_path / "cfg" / "private.txt").write_text("SecretProject\n")
+    sid, asked = "77777777-aaaa-bbbb-cccc-000000000000", "ask me@example.com about SecretProject"
+    if agent == "claude":
+        write_transcript(tmp_path / "claude-projects", origin, sid, asked)
+    else:
+        write_codex_transcript(tmp_path, origin, sid, asked)
+
+    fk(["close", "--sessions", "all", "--keep-open"], cwd=origin, env=env)
+
+    committed = git(origin, "log", "-p", "--format=%B")
+    assert "about [PRIVATE]" in committed and "SecretProject" not in committed and "me@example.com" not in committed
+
+
+def test_sessions_that_begin_in_the_same_minute_are_all_exported(origin, env, tmp_path):
+    for n in (1, 2):                                                # a Codex id begins with the time
+        write_codex_transcript(tmp_path, origin, f"01a29e3e-e0d{n}-7ad2-a85a-7456714043a{n}", f"chat number {n}")
+    fk(["sessions", "export"], cwd=origin, env=env)
+    write_codex_transcript(tmp_path, origin, "01a29e3e-e0d3-7ad2-a85a-7456714043a3", "chat number 3")
+
+    fk(["sessions", "export"], cwd=origin, env=env)
+
+    kept = sorted(p.read_text().splitlines()[0] for p in (origin / ".sessions" / "codex").glob("*.md"))
+    assert kept == ["# chat number 1", "# chat number 2", "# chat number 3"]
+    assert "nothing new" in fk(["sessions", "export"], cwd=origin, env=env).stdout
 
 
 def test_here_reads_state_and_fork(origin, env):
@@ -408,6 +518,8 @@ def test_close_asks_whoever_hosts_the_repo(origin, env, tmp_path, shared, addres
 @pytest.mark.parametrize("address, listed, committed", [
     ("git@git.example.org:me/thing.git", "Git.Example.org", True),
     ("git@homeserver:repos/thing.git", "nas homeserver.lan", True),  # by the name ~/.ssh/config gives it
+    ("git@homeserver:repos/thing.git", "homeserver", False),         # and not by the alias, which can lead elsewhere
+    ("team@homeserver:repos/thing.git", "homeserver homeserver.lan", False),
     ("git@github.com:testorg/public.git", "github.com", False),      # GitHub is always asked
 ])
 def test_a_host_you_list_is_private(origin, env, tmp_path, shared, address, listed, committed):
@@ -893,6 +1005,30 @@ def test_a_copied_folder_does_not_bring_what_its_links_point_at(origin, spec, en
     assert "private question" not in git(Path(env["REMOTE"]), "log", "-p", "--all")
 
 
+@pytest.mark.parametrize("how", [["--visibility", "public"], ["--layout", "skill"], ["--worktree"]])
+def test_a_moved_folder_does_not_publish_where_its_links_point(origin, spec, env, tmp_path, shared, links, how):
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+
+    p = fk(["create", "--name", "my-thing", "--spec", str(spec), "--file", "tangent", *how, "--no-launch"],
+           cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and all(f"tangent/{name}" in p.stderr for name in links) and "same.py" not in p.stderr
+    assert (origin / "tangent" / "whole.md").is_symlink() and git(origin, "log", "--format=%s") == "init"
+    assert not (tmp_path / "dev" / "my-thing").exists() and not (origin.parent / "origin--my-thing").exists()
+
+
+def test_a_worktree_takes_the_links_the_repo_already_has(origin, spec, env, shared, links):
+    env["VISIBILITY"] = "PUBLIC"
+    git(origin, "add", "tangent")
+    git(origin, "commit", "-q", "-m", "docs: links")
+    shared()
+
+    fk(["create", "--name", "feature", "--spec", str(spec), "--file", "tangent", "--worktree", "--no-launch"], cwd=origin, env=env)
+
+    assert (origin.parent / "origin--feature" / "tangent" / "whole.md").is_symlink()
+
+
 def test_a_worktree_keeps_the_links_its_branch_already_has(origin, spec, env, links):
     git(origin, "add", "tangent/discussion.md")
     git(origin, "commit", "-q", "-m", "docs: a link")
@@ -1024,7 +1160,7 @@ def test_removing_a_worktree_keeps_every_note_and_names_what_goes(origin, spec, 
     kept = origin / ".sessions" / "forks" / "feature-2"
     assert "an earlier fork" in earlier.read_text() and "Provenance" in (kept / "FORK.md").read_text()
     assert "a project inside it" in (kept / "tangent" / ".sessions" / "STATE.md").read_text()
-    assert not wt.exists() and "tangent/local.db" in out and "main.db" not in out
+    assert (wt / "tangent" / "local.db").exists() and "tangent/local.db" in out and "main.db" not in out
 
 
 def test_two_notes_for_one_place_in_the_archive_are_both_kept(origin, spec, env, shared):
@@ -1064,9 +1200,125 @@ def test_ignored_files_that_differ_or_lie_in_ignored_folders_are_named(origin, s
 
     out = fk(["merge", "--from", str(wt)], cwd=origin, env=env).stdout
 
-    named = next(l for l in out.splitlines() if "ignored files" in l).split("no copy of: ")[1]
+    named = next(l for l in out.splitlines() if "no copy of" in l).split("no copy of: ")[1]
     assert named.startswith("edited.db, longer.db, shortcut, data/only-00.txt") and named.endswith(" and 12 more")
     assert "same.db" not in named and "both.txt" not in named and named.count(",") == 11
+
+
+@pytest.mark.parametrize("on_disk", [None, "# another version\n", "# staged\n"])
+def test_a_staged_note_does_not_go_with_the_worktree(origin, spec, env, shared, on_disk):
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    note = wt / "FORK.md"
+    note.write_text("# staged\n")
+    git(wt, "add", "FORK.md")
+    note.write_text(on_disk) if on_disk else note.unlink()
+
+    p = fk(["merge", "--from", str(wt)], cwd=origin, env=env, check=False)
+
+    if on_disk == "# staged\n":
+        assert "# staged\n" in [f.read_text() for f in (origin / ".sessions" / "forks" / "feature").glob("FORK*.md")]
+    else:
+        assert p.returncode == 1 and "FORK.md" in p.stderr and git(wt, "show", ":FORK.md") == "# staged"
+
+
+@pytest.mark.parametrize("where", ["in the worktree", "in both, and different", "assumed unchanged", "a link to the worktree"])
+def test_a_worktree_with_the_only_copy_of_a_file_stays(origin, spec, env, where):
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    (origin / ".git" / "info").mkdir(exist_ok=True)
+    (origin / ".git" / "info" / "exclude").write_text("data\n")
+    (wt / "feature.py").write_text("x = 1\n")
+    git(wt, "add", "feature.py")
+    git(wt, "commit", "-q", "-m", "feat: feature")
+    only = wt / "main.py" if where == "assumed unchanged" else wt / "data" / "local.db"
+    if where == "assumed unchanged":
+        git(wt, "update-index", "--assume-unchanged", "main.py")
+    else:
+        only.parent.mkdir()
+    only.write_text("the only copy\n")
+    if where == "in both, and different":
+        (origin / "data").mkdir()
+        (origin / "data" / "local.db").write_text("an older one\n")
+    elif where == "a link to the worktree":
+        (origin / "data").symlink_to(wt / "data")
+
+    dry = fk(["merge", "--from", str(wt), "--dry-run"], cwd=origin, env=env).stdout
+    out = fk(["merge", "--from", str(wt)], cwd=origin, env=env).stdout
+
+    assert only.read_text() == "the only copy\n" and (origin / "feature.py").exists()
+    assert str(only.relative_to(wt)) in out and "leave the worktree, keep the branch" in dry
+    commands = [l.split(": ", 1)[1].strip() for l in out.splitlines() if ": git " in l]
+    assert len(commands) == 2 and "feat/feature" in git(origin, "branch")
+    for command in commands:                                        # what it prints does what it says
+        sh(["sh", "-c", command[command.index("git "):]], cwd=origin)
+    assert not wt.exists() and "feat/feature" not in git(origin, "branch")
+
+
+def test_the_command_for_a_worktree_with_a_changed_note_works_too(origin, spec, env, shared):
+    (origin / "STATE.md").write_text("# published by mistake\n")
+    git(origin, "add", "STATE.md")
+    git(origin, "commit", "-q", "-m", "docs: state")
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    with (origin / ".git" / "info" / "exclude").open("a") as fh:
+        fh.write("*.db\n")
+    (wt / "local.db").write_text("x")
+    (wt / "STATE.md").write_text("# the fork's news\n")
+
+    out = fk(["merge", "--from", str(wt)], cwd=origin, env=env).stdout
+
+    assert (wt / "STATE.md").read_text() == "# the fork's news\n"    # left as it was
+    assert "the fork's news" in "".join(f.read_text() for f in (origin / ".sessions" / "forks" / "feature").rglob("STATE*.md"))
+    sh(["sh", "-c", next(l for l in out.splitlines() if "git worktree remove" in l).split("above: ")[1]], cwd=origin)
+    assert not wt.exists()
+
+
+@pytest.mark.parametrize("why", ["merged", "notes in its commits", "commits its remote lacks"])
+def test_the_dry_run_says_what_happens_to_the_branch(origin, spec, env, tmp_path, shared, public, why):
+    if why == "commits its remote lacks":
+        shared(str(tmp_path / "remote.git"))
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    if why == "commits its remote lacks":
+        close(wt, env, tmp_path)
+        (wt / "later.py").write_text("x = 1\n")
+        close(wt, env, tmp_path, "--no-push")
+    elif why == "notes in its commits":
+        git(origin, "remote", "add", "origin", PUBLIC)
+
+    dry = fk(["merge", "--from", str(wt), "--dry-run"], cwd=origin, env=env).stdout
+    out = fk(["merge", "--from", str(wt)], cwd=origin, env=env).stdout
+
+    stays = "feat/feature" in git(origin, "branch")
+    assert stays is (why != "merged") and not wt.exists()
+    assert ("keep the branch feat/feature" in dry) is stays and ("git branch -d" in dry) is not stays
+    assert ("still here" in out) is stays
+
+
+@pytest.mark.parametrize("how", ["taken and not touched", "in the fork's commits", "a file where a folder goes"])
+def test_merge_does_not_write_over_a_file_only_the_origin_has(origin, spec, env, how):
+    fk(["create", "--name", "feature", "--spec", str(spec), "--file", "tangent", "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    mine = origin / {"taken and not touched": "tangent/thing.py", "in the fork's commits": "local.db", "a file where a folder goes": "tangent"}[how]
+    (origin / ".git" / "info").mkdir(exist_ok=True)
+    (origin / ".git" / "info" / "exclude").write_text("*.db\ntangent\n")
+    if how == "in the fork's commits":
+        (wt / "local.db").write_text("the fork's\n")
+        git(wt, "add", "-f", "local.db")
+        git(wt, "commit", "-q", "-m", "feat: data")
+    mine.parent.mkdir(exist_ok=True)
+    mine.write_text("only the origin has this\n")
+    before = git(origin, "log", "--format=%H")
+
+    p = fk(["merge", "--from", str(wt)], cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and str(mine.relative_to(origin)) in p.stderr
+    assert mine.read_text() == "only the origin has this\n" and git(origin, "log", "--format=%H") == before and wt.exists()
 
 
 def test_an_edited_note_that_is_already_public_does_not_block_a_merge(origin, spec, env, shared):
@@ -1165,6 +1417,57 @@ def test_merging_into_a_public_repo_does_not_name_the_project(origin, spec, env,
 
     assert [p for p in remote() if p.startswith("packages/widget/")] and "not pushed" not in out
     assert "secret-client" not in git(tmp_path / "remote.git", "log", "--format=%B")
+
+
+@pytest.mark.parametrize("handoff", ["tracked", "in .sessions", "in its history"])
+def test_a_readme_with_the_handoff_in_it_stays_in_the_fork(origin, env, tmp_path, shared, handoff):
+    env["VISIBILITY"] = "PUBLIC"
+    remote = shared()
+    fork = tmp_path / "dev" / "widget"
+    sh(["git", "init", "-q", "-b", "main", str(fork)])
+    git(fork, "config", "log.showRoot", "false")
+    (fork / "widget.py").write_text("x = 1\n")
+    (fork / "README.md").write_text("# widget\n\nwidget — for Secret Client\n\n- `FORK.md` — why this exists\n")   # as `create` wrote it
+    note = fork / (".sessions/FORK.md" if handoff == "in .sessions" else "FORK.md")
+    note.parent.mkdir(exist_ok=True)
+    note.write_text("# widget — for Secret Client\n\n## Why this exists\n")
+    if handoff == "in .sessions":
+        (fork / ".git" / "info").mkdir(exist_ok=True)
+        (fork / ".git" / "info" / "exclude").write_text(".sessions/\n")
+    git(fork, "add", "-A")
+    git(fork, "commit", "-q", "-m", "feat: widget")
+    if handoff == "in its history":
+        git(fork, "rm", "-q", "FORK.md")
+        git(fork, "commit", "-q", "-m", "docs: no handoff")
+
+    dry = fk(["merge", "--from", str(fork), "--dry-run"], cwd=origin, env=env).stdout
+    out = fk(["merge", "--from", str(fork)], cwd=origin, env=env).stdout
+    close(origin, env, tmp_path)
+
+    assert [p for p in remote() if p.startswith("widget/")] == ["widget/widget.py"]
+    assert "left out README.md" in dry and "left out README.md" in out
+    assert "Secret Client" not in git(tmp_path / "remote.git", "log", "-p")
+
+
+def test_a_readme_of_its_own_comes_along_and_a_link_out_of_the_fork_does_not(origin, env, tmp_path, shared):
+    env["VISIBILITY"] = "PUBLIC"
+    remote = shared()
+    fork = tmp_path / "dev" / "widget"
+    sh(["git", "init", "-q", "-b", "main", str(fork)])
+    (fork / "README.md").write_text("# widget\n\nHow to use it.\n")
+    (fork / ".sessions").mkdir()
+    (fork / ".sessions" / "FORK.md").write_text("# widget\n\n---\n\nBecause of Secret Client.\n")
+    (fork / ".git" / "info").mkdir(exist_ok=True)
+    (fork / ".git" / "info" / "exclude").write_text(".sessions/\n")
+    (fork / "data").symlink_to(tmp_path / "secret-client" / "data")
+    git(fork, "add", "-A")
+    git(fork, "commit", "-q", "-m", "feat: widget")
+
+    out = fk(["merge", "--from", str(fork)], cwd=origin, env=env).stdout
+    close(origin, env, tmp_path)
+
+    assert [p for p in remote() if p.startswith("widget/")] == ["widget/README.md"] and "left out data" in out
+    assert "secret-client" not in git(tmp_path / "remote.git", "log", "-p")
 
 
 def test_a_fork_copied_without_its_history_brings_only_what_git_tracks(origin, spec, env, tmp_path, shared):
