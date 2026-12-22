@@ -107,6 +107,10 @@ Claude transcript (secrets scrubbed) into `.sessions/`, commits, creates and pus
 GitHub repo, symlinks skills into `~/.claude/skills/`, opens a new terminal window
 running the agent with an opening prompt that reads `FORK.md`.
 
+In a public repo, or a worktree of one, `FORK.md`, `STATE.md`, the carried conventions and
+the transcript are not committed. They stay in `.sessions/`, which git ignores, and the
+opening prompt points there.
+
 ## 6. Report and carry on
 
 Tell the user: where it went, the repo URL, that the new window is open, and that

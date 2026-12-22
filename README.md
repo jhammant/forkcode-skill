@@ -96,7 +96,7 @@ session in that directory, so "carry on" is a complete first message.
 
 ## Conversations as code assets
 
-Every fork and close exports the transcript into the repo:
+Every fork and close exports the transcript into `.sessions/`, and commits it when the repo is private:
 
 ```text
 .sessions/
@@ -123,9 +123,24 @@ What gets removed on export, in order:
   case-insensitive. Private repo names, people, clients. Replaced with `[PRIVATE]`.
 
 That is a net, not a guarantee: a transcript is everything the agent saw, including
-tool output. `/closecode` asks before committing transcripts to a public repo. Grep
-the export for your own name before pushing; `--sessions none` or a `.sessions/` line in
-`.gitignore` keeps them local.
+tool output. So it is only committed to a repo nobody else can read.
+
+### Repos other people can read
+
+`create`, `close` and `merge` ask `gh` or `glab` who can read each remote. A folder, or a
+machine on your own network, counts as private. If any remote is public, open to your whole
+organisation or can't be checked:
+
+- `FORK.md`, `STATE.md`, the carried conventions and the transcripts stay on your computer in
+  `.sessions/`. Git ignores it through `.git/info/exclude`, so the repo shows no trace of it.
+  `forkcode here` still reads them.
+- `close` commits changes to files git already tracks. It lists new files instead of adding them.
+- `close` won't push commits that hold notes, even if a later commit deleted them.
+- `merge` copies in a fork without its history when that history holds notes.
+
+`--commit-notes` commits them anyway, and is remembered for that repo (`git config
+forkcode.commitNotes true`). If you make a private repo public later, its old notes are still in
+its history.
 
 ## Worktree or new repo?
 

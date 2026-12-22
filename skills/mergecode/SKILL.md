@@ -17,8 +17,8 @@ FORKCODE=~/.claude/skills/forkcode/scripts/forkcode
 ## Steps
 
 1. **Find the fork.** `$FORKCODE list` shows every fork with its path. Read the fork's
-   `FORK.md` and `STATE.md` (if present) so you can say what is coming back and whether
-   it is finished.
+   `FORK.md` and `STATE.md` (in `.sessions/` if the repo is public) so you can say what
+   is coming back and whether it is finished.
 2. **Both sides clean.** Merge refuses if either repo has uncommitted changes. If the
    fork is dirty, suggest `/closecode` in its window, or commit it here.
 3. **Dry run, then confirm the destination.**
@@ -33,6 +33,9 @@ FORKCODE=~/.claude/skills/forkcode/scripts/forkcode
    fork's version, and the fork's `FORK.md`/`STATE.md` are filed under
    `.sessions/forks/<name>/`; the origin keeps its own notes. Any other conflict aborts
    the merge and tells you to run `git merge` by hand.
+
+   If others can read the origin, the fork's notes are filed in the same place but not
+   committed, and a repo fork whose history holds notes is copied in without that history.
 4. **Repo forks**: `--archive-repo` archives the GitHub repository afterwards (read-only,
    still visible). Ask before using it. `--copy` merges without history if subtree is
    unavailable or unwanted.
