@@ -109,8 +109,10 @@ running the agent with an opening prompt that reads `FORK.md`.
 
 In a new public project, or a worktree of a repo others can read, `FORK.md`, `STATE.md`, the
 carried conventions and the transcript are not committed. They stay in `.sessions/`, which git
-ignores, and the opening prompt points there. A public project refuses notes given with
-`--file`. No README gets text from the handoff: write a real one from the code.
+ignores, and the opening prompt points there. A public project and `--layout skill` refuse
+notes given with `--file`. `--copy` leaves out links that lead out of the folder you copy, and
+lists them. The first push goes through the same check as `close`: if it prints `not pushed`,
+pass the reason on. No README gets text from the handoff: write a real one from the code.
 
 ## 6. Report and carry on
 

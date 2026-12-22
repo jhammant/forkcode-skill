@@ -140,16 +140,23 @@ git config --global --add forkcode.privateHosts my-server
 If any remote is public, open to your whole organisation or can't be checked:
 
 - `FORK.md`, `STATE.md`, the carried conventions and the transcripts stay on your computer in
-  `.sessions/`. Git ignores it through `.git/info/exclude`, so the repo's own files don't change.
-  `forkcode here` still reads them.
+  `.sessions/`. Git ignores new files there through `.git/info/exclude`, so the repo's own files
+  don't change. That does nothing for a session file git already tracks: it stays in the repo, and
+  `close` leaves your changes to it uncommitted. `forkcode here` still reads them.
 - `create --visibility public` starts the README with the project's name and nothing else, and
-  refuses a note given with `--file`.
-- `close` commits changes to files git already tracks. It lists new files instead of adding them.
+  refuses a note given with `--file`. So does `--layout skill`, whoever can read it.
+- `close` commits changes to files git already tracks, except notes. It lists new files instead of
+  adding them.
 - `close` asks the remote what it already has. It doesn't push new commits that hold notes, even
   if a later commit deleted them, or that have a message in which forkcode named a conversation
   or another project.
-- `merge` leaves the fork's notes out. If the fork's commits hold any, a worktree fork comes back
-  as one commit and a separate repo is copied in without its history.
+- `merge` leaves the fork's notes out, and the fork's name out of its commit message. If the fork's
+  commits hold any notes, a worktree fork comes back as one commit and a separate repo is copied in
+  without its history. It refuses while a note is staged in the origin.
+
+forkcode can't check a server when git has an ssh command of its own (`core.sshCommand`,
+`GIT_SSH_COMMAND`), unless the address is a GitHub or GitLab one, or when `insteadOf` settings
+change an address twice.
 
 `close` only ever pushes the branch you are on: no tags and no other branches.
 
@@ -172,7 +179,8 @@ them back with a `--no-ff` merge, taking the fork's version of those paths, and 
 the fork's `FORK.md` and `STATE.md` under `.sessions/forks/<name>/` so the origin's
 own notes are never overwritten. The worktree's folder is then removed, along with files
 git ignores there, such as a local database. `merge` names the ones the origin doesn't
-have, and `merge --dry-run` does so before anything happens. Use a worktree for a
+have or has a different version of (a dozen at most, and a count), and `merge --dry-run` does
+so before anything happens. Use a worktree for a
 sub-feature of the same product. Use a new repo when the thing is independently useful or
 will be published.
 

@@ -70,8 +70,9 @@ everything a session says (unreleased drafts, third-party names, internal reason
 and a public repo is forever. So don't add them by hand, and use `--commit-notes` only
 if the user asks for it. Private or local repos: export and commit by default.
 
-In such a repo `close` also leaves new files alone and lists them. Before you close, read
-the ones that belong in the repo and commit them by name.
+In a repo others can read, or that it can't check, `close` also leaves new files alone and
+lists them. Before you close, read the ones that belong in the repo and commit them by name.
+In a private or local repo it commits new files too.
 
 `--sessions all` also exports every earlier Claude and Codex session for this repo.
 

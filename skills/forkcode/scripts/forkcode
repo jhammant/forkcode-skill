@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import filecmp
 import itertools
 import json
 import os
@@ -133,8 +134,13 @@ SECRET_PATTERNS = [
 
 # ----------------------------------------------------------------- helpers ---
 
+def no_login(text: str) -> str:
+    """The text without the user:password@ of any address in it. A token can stand where the user name does."""
+    return re.sub(r"://[^/\s]*@", "://", text)
+
+
 def die(msg: str, code: int = 1) -> None:
-    print(f"forkcode: {msg}", file=sys.stderr)
+    print(f"forkcode: {no_login(msg)}", file=sys.stderr)
     sys.exit(code)
 
 
@@ -155,7 +161,7 @@ def git(root: Path, *args: str, stdin: str = "", index: str = "") -> str:
     p = subprocess.run(["git", "--no-replace-objects", "--literal-pathspecs", *args], cwd=str(root), capture_output=True,
                        input=stdin.encode("utf-8", "surrogateescape"), env={**os.environ, "GIT_INDEX_FILE": index} if index else None)
     if p.returncode != 0:
-        raise GitError(f"git {args[0]}: {(p.stderr or p.stdout).decode(errors='replace').strip()}")
+        raise GitError(no_login(f"git {args[0]}: {(p.stderr or p.stdout).decode(errors='replace').strip()}"))
     return p.stdout.decode("utf-8", "surrogateescape")
 
 
@@ -225,7 +231,8 @@ CARRIED_CONVENTIONS = "# Conventions carried from "
 WRITTEN_BY_FORKCODE = re.compile(rf"^({CARRIED_CONVENTIONS}|- Forked by `forkcode` on |_Updated by `forkcode close` on |"
                                  r"_Living note\. FORK\.md says )", re.M)
 # A message with a conversation's title or a project's name in it. Squashing commits leaves it in the text below the subject.
-OWN_MESSAGE = re.compile(r"^[^\w\n]*chore: (?:close session — (?!checkpoint$)|fork .+ (?:from |out to its own repo))", re.M)
+OWN_MESSAGE = re.compile(r"^[^\w\n]*(?:chore: (?:close session — (?!checkpoint$)|fork .+ (?:from |out to its own repo)|"
+                         r"index sessions of merged fork )|feat: merge (?:.+ back from its own repo|\S+ back$))", re.M)
 KEEP_OUT = f"# forkcode: notes stay on this computer\n{SESSIONS_DIRNAME}/\n".encode()
 ASK_ABOUT = {"github.com": "gh", "ssh.github.com": "gh", "gitlab.com": "glab", "altssh.gitlab.com": "glab"}
 COMMIT_NOTES_HELP = ("commit FORK.md, STATE.md and transcripts even though others can read the repo, or forkcode can't tell. "
@@ -233,7 +240,8 @@ COMMIT_NOTES_HELP = ("commit FORK.md, STATE.md and transcripts even though other
 WHY_NOT = {"public": "this repo is public", "internal": "your whole organisation can read this repo",
            "unknown": "I can't tell who can read this repo"}
 HOW_TO_TELL = ("GitHub and GitLab say so once you sign in with `gh` or `glab`. For a server only you can read: "
-               "git config --global --add forkcode.privateHosts HOST")
+               "git config --global --add forkcode.privateHosts HOST. I can't tell when git has an ssh command of its own "
+               "(core.sshCommand, GIT_SSH_COMMAND), or insteadOf settings that change an address twice")
 
 
 def ask(*cmd: str) -> str:
@@ -245,18 +253,31 @@ def ask(*cmd: str) -> str:
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
+def rewritten_again(root: Path, url: str) -> bool:
+    """Git's insteadOf settings change this push address once more when it is asked about, so the answer would come from
+    another repo than the one a push goes to."""
+    return git(root, "ls-remote", "--get-url", "--", url).rstrip("\n") != url
+
+
+def own_ssh_command(root: Path) -> bool:
+    """Git reaches servers with something other than plain `ssh`, so what `ssh -G` says need not be true."""
+    plain = shutil.which("ssh")
+    return ("GIT_SSH_COMMAND" in os.environ or os.environ.get("GIT_SSH", plain) != plain
+            or bool(run(["git", "config", "--get", "core.sshCommand"], cwd=root, check=False).stdout.strip()))
+
+
 def url_visibility(root: Path, url: str, private_hosts: set[str]) -> str:
     """private, internal, public or unknown. Only GitHub, GitLab, a folder that exists and the hosts you have listed
     are known. An address alone says nothing: a machine on your own network may be one a whole team uses."""
     try:
-        scp = re.match(r"(?:[^/@]*@)?(\[[^\]]*\]|[^/:]*):(.*)", url)   # user@host:path
-        if not url or re.match(r"[\w.+-]+::", url):                   # name::address starts a program that can send it anywhere
-            return "unknown"
+        scp = re.match(r"(?:([^/@]*)@)?(\[[^\]]*\]|[^/:]*):(.*)", url)   # user@host:path
+        if not url or re.match(r"[\w.+-]+::", url) or rewritten_again(root, url):   # name::address starts a program that
+            return "unknown"                                                       # can send it anywhere
         if "://" in url:
             u = urllib.parse.urlsplit(url)
-            scheme, host, port, path = u.scheme, u.hostname or "", u.port, u.path
+            scheme, user, host, port, path = u.scheme, urllib.parse.unquote(u.username or ""), u.hostname or "", u.port, u.path
         elif scp:
-            scheme, host, port, path = "ssh", scp[1].strip("[]").lower(), None, scp[2]
+            scheme, user, host, port, path = "ssh", scp[1], scp[2].strip("[]").lower(), None, scp[3]
         else:
             return "private" if (root / url).exists() else "unknown"
         if scheme == "file":
@@ -264,8 +285,12 @@ def url_visibility(root: Path, url: str, private_hosts: set[str]) -> str:
     except (ValueError, OSError):
         return "unknown"
     real = host
-    if "ssh" in scheme and not host.startswith("-"):                   # it may be an alias in ~/.ssh/config
-        real = next((l.split()[1].lower() for l in ask("ssh", "-G", host).splitlines() if l.startswith("hostname ")), host)
+    to = f"{user}@{host}" if user else host
+    if "ssh" in scheme and not to.startswith("-"):                     # it may be an alias in ~/.ssh/config, for this user or port
+        said = ask("ssh", "-G", *(["-p", str(port)] if port else []), to)
+        real = next((l.split()[1].lower() for l in said.splitlines() if l.startswith("hostname ")), host)
+    if "ssh" in scheme and not {host, real} <= set(ASK_ABOUT) and own_ssh_command(root):
+        return "unknown"
     if real not in ASK_ABOUT:
         return "private" if {host, real} & private_hosts else "unknown"
     if port not in (None, 22, 80, 443):
@@ -294,15 +319,19 @@ def push_urls(root: Path, remote: str) -> list[str]:
 
 
 def push_remote(root: Path) -> str:
-    """Where git is set to push this branch, or '' when nothing is set. It need not be the name of a remote."""
-    branch = run(["git", "symbolic-ref", "-q", "HEAD"], cwd=root, check=False).stdout.strip()
-    name = run(["git", "for-each-ref", "--format=%(push:remotename)", branch], cwd=root).stdout.strip() if branch else ""
-    return "" if name == "." else name      # "." is this repo itself
+    """Where git is set to push this branch, or '' when nothing is set. It need not be the name of a remote, and "." is
+    this repo itself. Read from the settings, because `git for-each-ref` knows no branch before its first commit."""
+    branch = run(["git", "symbolic-ref", "-q", "--short", "HEAD"], cwd=root, check=False).stdout.strip()
+    for key in (f"branch.{branch}.pushRemote", "remote.pushDefault", f"branch.{branch}.remote"):
+        name = run(["git", "config", "--get", key], cwd=root, check=False).stdout.strip()
+        if name:      # a branch that only follows another one here has "." as its remote: nobody chose where it is pushed
+            return "" if name == "." and key.endswith(".remote") else name
+    return ""
 
 
 def readers(root: Path) -> dict[str, str]:
     """Who can read each place this checkout can push to. Unknown for one that git has no address for."""
-    names = sorted({n for n in (*git(root, "remote").split(), push_remote(root)) if n})
+    names = sorted({*git(root, "remote").split(), push_remote(root)} - {"", "."})
     listed = run(["git", "config", "--get-all", "forkcode.privateHosts"], cwd=root, check=False).stdout
     hosts = set(re.split(r"[\s,]+", listed.lower())) - {""}
     places = [(name, url) for name in names for url in push_urls(root, name) or [""]]
@@ -311,10 +340,17 @@ def readers(root: Path) -> dict[str, str]:
     return {name: worst([w for (n, _), w in zip(places, who) if n == name]) for name in names}
 
 
-def may_commit_notes(root: Path, seen: dict[str, str]) -> bool:
-    """Nobody else can read any of its remotes, or you have said to commit them anyway."""
+def told_to_commit_notes(root: Path) -> bool:
     said = run(["git", "config", "--type=bool", "--get", "forkcode.commitNotes"], cwd=root, check=False).stdout.strip()
-    return said == "true" or worst(seen.values()) == "private"
+    return said == "true"
+
+
+def may_commit_notes(root: Path, said: bool = False) -> tuple[bool, dict[str, str]]:
+    """Whether notes go into git, and who can read its remotes. They do when nobody else can, or when you have said to
+    commit them anyway. Then nobody is asked, because the answer would change nothing."""
+    said = said or told_to_commit_notes(root)
+    seen = {} if said else readers(root)
+    return said or worst(seen.values()) == "private", seen
 
 
 def say_kept_out(seen: dict[str, str]) -> None:
@@ -427,14 +463,18 @@ def push(root: Path, seen: dict[str, str], notes: bool) -> str:
     if not branch:
         return "not pushed: no branch is checked out"
     names, chosen = git(root, "remote").split(), push_remote(root)
+    if chosen == ".":
+        return "not pushed: this branch is set to push to this repo itself"
     remote = chosen or (names[0] if len(names) == 1 else "origin")
     urls = push_urls(root, remote)
     if not urls:
-        return f"not pushed: this branch goes to '{remote}', and git has no address for that"
+        return f"not pushed: this branch goes to '{no_login(remote)}', and git has no address for that"
     if not notes and seen.get(remote) != "private":
         told, unfetched = [], False
         try:
             for url in urls:
+                if rewritten_again(root, url):
+                    return f"not pushed: can't tell what that would publish, because git's settings rewrite {no_login(url)} a second time"
                 refs = git(root, "ls-remote", "--", url, "refs/heads/*", "refs/tags/*").split("\n")
                 has = [ref.split("\t")[0] for ref in refs if ref]
                 told += [t for t in told_by(root, "HEAD", has) if t not in told]
@@ -448,7 +488,7 @@ def push(root: Path, seen: dict[str, str], notes: bool) -> str:
     first = ["-u"] if remote == "origin" and not chosen else []
     # With no ":name" after it, a branch goes to the name the remote's own settings give it, else to the same name.
     p = run(["git", "push", "-q", *first, "--no-follow-tags", "--recurse-submodules=no", remote, branch], cwd=root, check=False)
-    return f"pushed {branch[len('refs/heads/'):]} to {remote}" if p.returncode == 0 else f"push failed: {p.stderr.strip()[:200]}"
+    return f"pushed {branch[len('refs/heads/'):]} to {remote}" if p.returncode == 0 else f"push failed: {no_login(p.stderr.strip())[:200]}"
 
 
 def app_running(app: str) -> bool:
@@ -1041,19 +1081,42 @@ def _read_doc(path_arg: str | None, stdin_flag: bool, what: str) -> str:
     return text
 
 
-def _move_or_copy(src: Path, dest: Path, mode: str) -> None:
+def _copy(src: Path, dest: Path, folder: Path, skip: str = "") -> list[Path]:
+    """Copy a file or a folder. Links stay links, and one that leads out of `folder` is left out: what it points at may be
+    private. Returns the links left out."""
+    left: list[Path] = []
+
+    def leads_out(p: Path) -> bool:
+        return p.is_symlink() and (os.path.isabs(os.readlink(p)) or not Path(os.path.realpath(p)).is_relative_to(folder.resolve()))
+
+    def leave(here: str, names: list[str]) -> list[str]:
+        out = [n for n in names if n != skip and leads_out(Path(here, n))]
+        left.extend(Path(here, n) for n in out)
+        return out + [skip]
+
+    if leads_out(src):
+        return [src]
+    if src.is_dir() and not src.is_symlink():
+        shutil.copytree(src, dest, symlinks=True, ignore=leave)
+    else:
+        shutil.copy2(src, dest, follow_symlinks=False)
+    return left
+
+
+def _move_or_copy(src: Path, dest: Path, mode: str, folder: Path) -> list[Path]:
     """Move (or copy) src to dest. A worktree checkout already contains the tracked
     version of dest; replace it with the origin's working copy rather than nesting
-    src inside it (shutil.move would otherwise produce dest/src.name)."""
+    src inside it (shutil.move would otherwise produce dest/src.name).
+    `folder` is what you asked to copy. Returns the links in it that were left out."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.is_dir() and not dest.is_symlink():
         shutil.rmtree(dest)
     elif dest.exists() or dest.is_symlink():
         dest.unlink()
     if mode == "copy":
-        (shutil.copytree if src.is_dir() else shutil.copy2)(src, dest)
-    else:
-        shutil.move(str(src), str(dest))
+        return _copy(src, dest, folder)
+    shutil.move(str(src), str(dest))
+    return []
 
 
 def _commit_origin_removal(origin_root: Path, moved: list[str], message: str) -> int:
@@ -1100,12 +1163,21 @@ def cmd_create(args: argparse.Namespace) -> None:
     license_kind = args.license or cfg["license"]
     if target.exists():
         die(f"{target} already exists — pick another --name or --dir")
-    seen = readers(origin_root) if args.worktree else {"origin": "public"} if visibility == "public" else {}
-    private = args.commit_notes or (may_commit_notes(origin_root, seen) if args.worktree else not seen)
+    private, seen = may_commit_notes(origin_root, args.commit_notes) if args.worktree else (
+        args.commit_notes or visibility != "public", {"origin": "public"} if visibility == "public" else {})
     given = [str(f.relative_to(origin_root)) for f in files]
-    refused = [f for f in given if is_note(f, on_disk(origin_root))] if visibility == "public" and not private else []
+    closed = not args.commit_notes and (visibility == "public" or layout == "skill")   # in skill/ it would lose the folder that marks it
+    refused = [f for f in given if is_note(f, on_disk(origin_root))] if closed else []
     if refused:
-        die(f"--file {some(refused)}: notes don't go into a public project. Leave them out, or use --commit-notes")
+        die(f"--file {some(refused)}: notes don't go into a public project or a skill. Leave them out, or use --commit-notes")
+    # Moving one file onto another would lose it.
+    clash = [given[i] for i, a in enumerate(files) for j, b in enumerate(files)
+             if i != j and (a == b or a in b.parents or (layout == "skill" and a.name.lower() == b.name.lower()))]
+    if clash:
+        die(f"--file {some(sorted(set(clash)))}: another --file would land in the same place. Give a folder or the files in it, "
+            "and rename files that would have the same name in a skill")
+    if "FORK.md" in given and (origin_root / "FORK.md").read_text() != spec_text:
+        die("--file FORK.md: the handoff in --spec is written there. Rename the file first")
     notes = target if private else target / SESSIONS_DIRNAME
     opening_prompt = OPENING_PROMPT.format(fork_md=(notes / "FORK.md").relative_to(target))
 
@@ -1151,23 +1223,31 @@ def cmd_create(args: argparse.Namespace) -> None:
 
     # 2. move/copy the tangent files
     moved: list[str] = []
+    links: list[Path] = []
     for src in files:
         rel = src.relative_to(origin_root)
         if layout == "skill" and len(files) == 1 and src.is_dir() and (src / "SKILL.md").exists():
             # A lone directory that already *is* a skill is flattened into skill/.
             for child in list(src.iterdir()):
-                _move_or_copy(child, dest_root / child.name, mode)
+                links += _move_or_copy(child, dest_root / child.name, mode, src)
             if mode == "move" and src.exists() and not any(src.iterdir()):
                 src.rmdir()
         elif layout == "skill":
-            _move_or_copy(src, dest_root / rel.name, mode)
+            links += _move_or_copy(src, dest_root / rel.name, mode, src)
         else:
-            _move_or_copy(src, dest_root / rel, mode)
+            links += _move_or_copy(src, dest_root / rel, mode, src)
         moved.append(str(rel))
+    left = [str(p.relative_to(origin_root)) for p in links]
+    if left:
+        print(f"files:    left out {some(left)}, because a link that leads out of its folder may point at something private")
+    if left and branch:                             # the branch keeps the ones it already had
+        had = git_paths(target, "ls-files", "--", *left)
+        if had:
+            git(target, "checkout", "-q", "--", *had)
     if mode == "move" and origin_git and moved:
         if branch:                                  # `merge` looks for this message
             message = f"chore: fork {args.name} out to branch {branch}"
-        elif may_commit_notes(origin_root, readers(origin_root)):
+        elif may_commit_notes(origin_root)[0]:
             message = f"chore: fork {args.name} out to its own repo"
         else:                                       # others can read the origin, and the new project may be private
             message = "chore: move files to their own repo"
@@ -1253,12 +1333,14 @@ def cmd_create(args: argparse.Namespace) -> None:
     repo_url = ""
     if visibility != "none":
         p = run(["gh", "repo", "create", f"{org}/{args.name}", f"--{visibility}", "--source", str(target),
-                 "--remote", "origin", "--push"], check=False)
+                 "--remote", "origin"], check=False)
         if p.returncode != 0:
-            print(f"forkcode: gh repo create failed (repo is still fine locally):\n{p.stderr.strip()}", file=sys.stderr)
+            print(f"forkcode: gh repo create failed (repo is still fine locally):\n{no_login(p.stderr.strip())}", file=sys.stderr)
         else:
             repo_url = f"https://github.com/{org}/{args.name}"
             print(f"github:   {repo_url}")
+            may, who = may_commit_notes(target)      # not what we asked for: where git's settings really send it
+            print("git:      " + push(target, who, may))
 
     if (target / ".git").is_dir():   # a new repo gets its own board; a worktree fork stays on its origin's
         board("project", str(target))
@@ -1307,8 +1389,7 @@ def cmd_sessions(args: argparse.Namespace) -> None:
             print(f"{when}  {s['agent']:<6} {s['id'][:8]}  {s['title'] or '(untitled)':<60} {' '.join(flags)}")
         return
     if args.action == "export":
-        seen = readers(root) if git_root(root) else {}
-        private = may_commit_notes(root, seen)
+        private, seen = may_commit_notes(root) if git_root(root) else (True, {})
         if git_root(root):
             ignore_notes(root, not private)
         if args.current:
@@ -1368,8 +1449,7 @@ def cmd_close(args: argparse.Namespace) -> None:
     if root:
         if args.commit_notes:
             run(["git", "config", "forkcode.commitNotes", "true"], cwd=root)
-        seen = readers(root)
-        private = may_commit_notes(root, seen)
+        private, seen = may_commit_notes(root)
         notes = root if private else root / SESSIONS_DIRNAME
         ignore_notes(root, not private)
         if not private:
@@ -1472,13 +1552,23 @@ def _file_notes(root: Path, src: Path, name: str, paths: list[str], what: str, s
     filed = []
     for path in paths:
         inside = path.split("/", 1)[1] if path.lower().startswith(f"{SESSIONS_DIRNAME}/") else path
-        to = folder / (path if (folder / inside).exists() else inside)
+        numbered = (str(Path(path).with_name(f"{Path(path).stem}-{n}{Path(path).suffix}")) for n in itertools.count(2))
+        to = next(folder / p for p in itertools.chain([inside, path], numbered) if not (folder / p).exists())
         to.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src / path, to)
         filed.append(str(to.relative_to(root)))
     _index_fork(root, name, f"notes of merged {what}", f"forks/{folder.name}/", source)
     print(f"notes:    fork's notes filed under {folder.relative_to(root)}/")
     return filed
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        if a.is_symlink() or b.is_symlink():
+            return os.readlink(a) == os.readlink(b)
+        return filecmp.cmp(a, b, shallow=False)      # the size, then the bytes
+    except OSError:                                  # one of them isn't there, or can't be read
+        return False
 
 
 def _without(root: Path, tip: str, base: str, paths: list[str]) -> str:
@@ -1499,6 +1589,13 @@ def _merging(root: Path) -> bool:
     return run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=root, check=False).returncode == 0
 
 
+def _refuse_staged(root: Path) -> None:
+    """The merge's commit would take along whatever is staged. Only notes can be: other changes were refused before."""
+    staged = git_paths(root, "diff", "--cached", "--name-only", "--no-renames")
+    if staged:
+        die(f"{root} has {some(staged)} staged, and the merge would commit that too — `git restore --staged` it first")
+
+
 def _merge_worktree(root: Path, src: Path, branch: str, private: bool, seen: dict[str, str], dry: bool) -> None:
     """`git merge --no-ff` of a worktree fork's branch, resolving the conflicts forkcode
     itself set up: paths the fork commit deleted from the origin branch and the fork then
@@ -1511,14 +1608,13 @@ def _merge_worktree(root: Path, src: Path, branch: str, private: bool, seen: dic
     told = [] if private else told_by(root, ref, ["HEAD"])
     tracked = set(git_paths(src, "ls-files"))
     loose = [p for p in notes_in(src) if p not in tracked]          # notes in no commit: they would go with the folder
-    ignored = [e[3:] for e in git_paths(src, "status", "--porcelain", "--no-renames", "--untracked-files=normal", "--ignored")
-               if e.startswith("!! ")]
-    going = [p for p in ignored if not is_note(p.rstrip("/"), on_disk(src)) and not (root / p).exists()]
+    ignored = set(git_paths(src, "ls-files", "--others", "--ignored", "--exclude-standard")) - set(loose)   # in ignored folders too
+    going = sorted((p for p in ignored if not _same_file(src / p, root / p)), key=lambda p: (p.count("/"), p))
     if told:
         print(f"git:      it comes back as one commit without its notes: its own commits hold {some(told, 6)}, "
               f"and {WHY_NOT[worst(seen.values())]}")
     if going:
-        print(f"git:      ignored files that go when the worktree does: {some(going)}")
+        print(f"git:      ignored files that go when the worktree does, and that {root.name} has no copy of: {some(going)}")
     if dry:
         print("[dry-run] would: git merge --no-ff (taking the fork's version of the paths it took with it), "
               f"file the fork's notes under {SESSIONS_DIRNAME}/forks/, git worktree remove, git branch -d")
@@ -1526,6 +1622,7 @@ def _merge_worktree(root: Path, src: Path, branch: str, private: bool, seen: dic
     for repo, hint in ((src, "commit or `forkcode close` it first"), (root, "commit them first")):
         if uncommitted(repo, private):
             die(f"{repo} has uncommitted changes in {some(uncommitted(repo, private))} — {hint}")
+    _refuse_staged(root)
     work = [p for p in git_paths(src, "ls-files", "--others", "--exclude-standard") if not is_note(p, on_disk(src))]
     if work:
         die(f"{src} has files that are in no commit: {some(work)} — commit, move or delete them first")
@@ -1575,7 +1672,7 @@ def _merge_worktree(root: Path, src: Path, branch: str, private: bool, seen: dic
     if told:
         git(root, "merge", "--quit")                          # what is staged becomes an ordinary commit, with no second parent
     if _merging(root) or something_staged(root):
-        run(["git", "commit", "-q", "-m", f"feat: merge {branch} back"], cwd=root)
+        run(["git", "commit", "-q", "-m", f"feat: merge {branch} back" if private else "feat: bring a fork back"], cwd=root)
 
     # The notes are filed now. Git won't remove a worktree with changes or with files it doesn't know, so clear those away.
     if edited:
@@ -1600,8 +1697,7 @@ def cmd_merge(args: argparse.Namespace) -> None:
         die(f"{src}: no such folder")
     name = src.name
     branch = _is_worktree_of(src, root)
-    seen = readers(root)
-    private = may_commit_notes(root, seen)
+    private, seen = may_commit_notes(root)
     if branch:
         print(f"merge:    worktree {tilde(str(src))} (branch {branch}) into {tilde(str(root))}")
         _merge_worktree(root, src, branch, private, seen, args.dry_run)
@@ -1623,15 +1719,18 @@ def cmd_merge(args: argparse.Namespace) -> None:
         return
     if uncommitted(root, private):
         die(f"{root} has uncommitted changes in {some(uncommitted(root, private))} — commit them first")
+    _refuse_staged(root)
     if is_repo and uncommitted(src, private):
         die(f"{src} has uncommitted changes in {some(uncommitted(src, private))} — commit or `forkcode close` it first")
     ignore_notes(root, not private)
 
+    # Others can read the origin, and the project coming back may be private.
+    message = f"feat: merge {name} back from its own repo" if private else "feat: bring files back from their own repo"
     used_subtree = False
     if is_repo and not args.copy and not told:
         head = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=src, check=False).stdout.strip() or "main"
         p = run(["git", "subtree", "add", "--prefix", dest_rel, str(src), head, "-m",
-                 f"feat: merge {name} back from its own repo"], cwd=root, check=False)
+                 message], cwd=root, check=False)
         used_subtree = p.returncode == 0
         if not used_subtree:
             print(f"git:      subtree unavailable ({short(p.stderr.strip(), 80)}) — copying instead")
@@ -1640,9 +1739,11 @@ def cmd_merge(args: argparse.Namespace) -> None:
             take = [p for p in git_paths(src, "ls-files") if private or not is_note(p, in_git(src, ":0"))]
             git(src, "checkout-index", "-z", "--stdin", f"--prefix={dest}/", stdin="\0".join(take))
         else:
-            shutil.copytree(src, dest, ignore=shutil.ignore_patterns(".git"))
-        run(["git", "add", "-A", "--", dest_rel], cwd=root)
-        run(["git", "commit", "-q", "-m", f"feat: merge {name} back from its own repo"], cwd=root)
+            left = [str(p.relative_to(src)) for p in _copy(src, dest, src, skip=".git")]
+            if left:
+                print(f"files:    left out {some(left)}, because a link that leads out of its folder may point at something private")
+        git(root, "add", "-A", "--", dest_rel)
+        git(root, "commit", "-q", "-m", message, "--", dest_rel)
     print(f"git:      merged {'with history (git subtree)' if used_subtree else 'by copy'}"
           + (f", without its history: that holds {some(told, 6)}, and {WHY_NOT[worst(seen.values())]}" if told else ""))
     index_changed = False
@@ -1683,10 +1784,10 @@ def cmd_readers(args: argparse.Namespace) -> None:
         die(f"{folder} is not in a git repository")
     seen = readers(root)
     for name, who in seen.items():
-        print(f"{name:<16} {who}")
+        print(f"{no_login(name):<16} {who}")
     if not seen:
         print("no remotes: it is only on this computer")
-    if may_commit_notes(root, seen):
+    if worst(seen.values()) == "private" or told_to_commit_notes(root):
         print("notes go into git")
         return
     who = worst(seen.values())

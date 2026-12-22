@@ -28,24 +28,28 @@ def git(cwd, *args):
 
 STAND_INS = {
     # `gh repo view` says public or private for a repo with that name, else $VISIBILITY, and fails when that is empty.
-    # `gh repo create` makes the remote and pushes
+    # `gh repo create` makes the remote, and pushes only with --push
     "gh": """
         case "$1 $2" in
           "repo view")
+            echo "lookup: gh $*" >> "$CALLS"
             case "$3" in */public) v=PUBLIC ;; */private) v=PRIVATE ;; *) v=$VISIBILITY ;; esac
             [ -n "$v" ] && echo "{\\"visibility\\": \\"$v\\"}" ;;
           "repo create")
             name=$3
-            while [ $# -gt 0 ]; do [ "$1" = --source ] && src=$2; shift; done
-            git -C "$src" remote add origin "git@github.com:$name.git" && git -C "$src" push -q -u origin HEAD ;;
+            while [ $# -gt 0 ]; do [ "$1" = --source ] && src=$2; [ "$1" = --push ] && push=1; shift; done
+            git -C "$src" remote add origin "git@github.com:$name.git" && { [ -z "$push" ] || git -C "$src" push -q -u origin HEAD; } ;;
           *) exit 1 ;;
         esac""",
     "glab": """[ -n "$VISIBILITY" ] && echo "{\\"visibility\\": \\"$VISIBILITY\\"}" """,
-    # an ssh config with two aliases, and a server that keeps x/public.git in public.git and everything else in $REMOTE
+    # an ssh config with two aliases, one of them another server for the user `team` and on port 2200, and a server that keeps x/public.git in public.git and everything else in $REMOTE
     "ssh": """
         if [ "$1" = -G ]; then
-          case "$2" in github-work) echo "hostname github.com" ;; homeserver) echo "hostname homeserver.lan" ;;
-                       *) echo "hostname $2" ;; esac
+          echo "lookup: ssh $*" >> "$CALLS"
+          for last; do :; done
+          case "$* " in *" team@homeserver "*|*" 2200 "*homeserver" ") echo "hostname team.example.org"; exit ;; esac
+          case "${last##*@}" in github-work) echo "hostname github.com" ;; homeserver) echo "hostname homeserver.lan" ;;
+                       *) echo "hostname ${last##*@}" ;; esac
           exit
         fi
         for last; do :; done
@@ -76,6 +80,8 @@ def nothing_of_yours(tmp_path, monkeypatch):
         "REMOTE": tmp_path / "remote.git", "VISIBILITY": "", "CALLS": tmp_path / "calls.log",
     }.items():
         monkeypatch.setenv(name, str(value))
+    # On a disk that can't run them, the real tools would be found instead.
+    assert {name: shutil.which(name) for name in STAND_INS} == {name: str(tmp_path / "bin" / name) for name in STAND_INS}
 
 
 @pytest.fixture
@@ -216,6 +222,21 @@ def test_create_refuses_existing_target_and_missing_file(origin, spec, env, tmp_
     assert p.returncode == 1 and "already exists" in p.stderr
     p = fk(["create", "--name", "x", "--spec", str(spec), "--file", "nope", "--no-launch"], cwd=origin, env=env, check=False)
     assert p.returncode == 1 and "does not exist" in p.stderr
+
+
+@pytest.mark.parametrize("layout, files", [
+    ("project", ["tangent/thing.py", "tangent"]), ("project", ["tangent", "tangent/thing.py"]), ("project", ["notes.md", "notes.md"]),
+    ("skill", ["tangent/thing.py", "other/thing.py"]), ("project", ["FORK.md"])])
+def test_create_refuses_to_move_one_file_onto_another(origin, spec, env, tmp_path, layout, files):
+    (origin / "other").mkdir()
+    (origin / "other" / "thing.py").write_text("print('other')\n")
+    (origin / "FORK.md").write_text("# not the handoff\n")
+
+    p = fk(["create", "--name", "x", "--spec", str(spec), "--layout", layout, *(a for f in files for a in ("--file", f)),
+            "--no-launch"], cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and p.stderr.startswith("forkcode: --file ") and "ename" in p.stderr
+    assert all((origin / f).exists() for f in files) and not (tmp_path / "dev" / "x").exists()
 
 
 def test_create_exports_birth_session(origin, spec, env, tmp_path):
@@ -398,6 +419,35 @@ def test_a_host_you_list_is_private(origin, env, tmp_path, shared, address, list
     assert ("STATE.md" in remote()) is committed
 
 
+@pytest.mark.parametrize("address", ["team@homeserver:repos/thing.git", "ssh://git@homeserver:2200/repos/thing.git"])
+def test_ssh_is_asked_about_the_user_and_port_in_the_address(origin, env, tmp_path, shared, address):
+    git(origin, "config", "forkcode.privateHosts", "homeserver.lan")    # the same name leads somewhere else for these
+    remote = shared(address)
+
+    close(origin, env, tmp_path)
+
+    assert "STATE.md" not in remote()
+
+
+@pytest.mark.parametrize("address, committed", [("git@homeserver:repos/thing.git", False), (
+    "git@github-work:testorg/private.git", False), ("git@github.com:testorg/private.git", True)])
+@pytest.mark.parametrize("setting", ["core.sshCommand", "GIT_SSH_COMMAND", "GIT_SSH"])
+def test_an_ssh_command_of_your_own_may_go_anywhere(origin, env, tmp_path, shared, setting, address, committed):
+    git(origin, "config", "forkcode.privateHosts", "homeserver.lan")
+    remote = shared(address)
+    mine = tmp_path / "mine" / "ssh"
+    mine.parent.mkdir()
+    shutil.copy(tmp_path / "bin" / "ssh", mine)
+    if setting == "core.sshCommand":
+        git(origin, "config", setting, str(mine))
+    else:
+        env[setting] = str(mine)
+
+    close(origin, env, tmp_path)
+
+    assert ("STATE.md" in remote()) is committed
+
+
 def test_a_lookup_that_fails_once_is_tried_again(origin, env, tmp_path, shared):
     remote = shared()
     (tmp_path / "bin" / "gh").write_text(
@@ -562,6 +612,65 @@ def test_close_still_pushes_a_merge_of_notes_the_remote_already_has(origin, env,
     assert "side.py" in git(tmp_path / "remote.git", "ls-tree", "-r", "--name-only", "side")
 
 
+@pytest.mark.parametrize("why", ["you said to commit them", "no remote"])
+def test_close_asks_nobody_when_the_answer_changes_nothing(origin, env, tmp_path, shared, why):
+    if why == "you said to commit them":
+        shared("git@github-work:testorg/public.git")
+        git(origin, "config", "forkcode.commitNotes", "true")
+
+    close(origin, env, tmp_path, "--no-push")
+
+    assert git(origin, "ls-files", "STATE.md") == "STATE.md"
+    assert "lookup:" not in Path(env["CALLS"]).read_text()
+
+
+def test_the_first_commit_knows_where_the_branch_is_pushed(env, tmp_path, public):
+    new = tmp_path / "new"
+    sh(["git", "init", "-q", "-b", "main", str(new)])
+    sh(["git", "init", "-q", "--bare", "-b", "main", env["REMOTE"]])
+    git(new, "remote", "add", "origin", env["REMOTE"])              # the only remote is a folder here
+    git(new, "config", "branch.main.pushRemote", PUBLIC)
+    (new / "main.py").write_text("x = 1\n")
+    git(new, "add", "main.py")
+
+    close(new, env, tmp_path)
+
+    assert git(new, "ls-tree", "-r", "--name-only", "HEAD") == "main.py" and refs(public) == []
+
+
+def test_close_does_not_push_to_an_address_git_changes_twice(origin, env, tmp_path, shared, public):
+    (origin / "STATE.md").write_text("# private\n")
+    git(origin, "add", "STATE.md")
+    git(origin, "commit", "-q", "-m", "docs: state")
+    mirror = str(tmp_path / "remote.git")
+    shared(mirror)                                                  # it has the notes, and a push doesn't go there
+    git(origin, "remote", "set-url", "origin", "git@github.com:testorg/first.git")
+    git(origin, "config", f"url.{PUBLIC}.insteadOf", "git@github.com:testorg/first.git")
+    git(origin, "config", f"url.{mirror}.insteadOf", PUBLIC)
+
+    out = close(origin, env, tmp_path)
+
+    assert refs(public) == [] and "a second time" in out.split("not pushed")[1]
+
+
+@pytest.mark.parametrize("login", ["me:hunter2", "hunter2"])
+def test_a_password_in_an_address_is_not_printed(origin, env, tmp_path, shared, login):
+    shared(str(tmp_path / "remote.git"))
+    address = f"https://{login}@git.example.org/thing.git"
+    git(origin, "config", "branch.main.pushRemote", address)
+    said = close(origin, env, tmp_path) + fk(["readers"], cwd=origin, env=env, check=False).stdout
+    assert said.count("https://git.example.org/thing.git") == 2 and "hunter2" not in said
+
+    git(origin, "config", "branch.main.pushRemote", "origin")
+    git(origin, "config", "forkcode.commitNotes", "true")
+    git(origin, "remote", "set-url", "origin", address)
+    (tmp_path / "bin" / "git").write_text(                          # a git that names the address when a push fails
+        f'#!/bin/sh\n[ "$1" = push ] && {{ echo "{"x" * 180} {address}" >&2; exit 1; }}\nexec {shutil.which("git")} "$@"\n')
+    (tmp_path / "bin" / "git").chmod(0o755)
+    said = close(origin, env, tmp_path)
+    assert "push failed" in said and "hun" not in said.split("push failed")[1]      # nor the part of it that fits in the message
+
+
 @pytest.mark.parametrize("setting", ["branch.main.pushRemote", "remote.pushDefault"])
 def test_close_does_not_push_to_an_address_that_is_no_remote(origin, env, tmp_path, shared, public, setting):
     remote = shared(str(tmp_path / "remote.git"))                   # the only remote is a folder here...
@@ -573,11 +682,13 @@ def test_close_does_not_push_to_an_address_that_is_no_remote(origin, env, tmp_pa
     assert "STATE.md" not in remote() and git(origin, "ls-files", "STATE.md") == ""
 
 
-@pytest.mark.parametrize("why", ["it pushes nowhere", "no branch"])
+@pytest.mark.parametrize("why", ["it pushes nowhere", "it pushes to itself", "no branch"])
 def test_close_does_not_push_somewhere_else_instead(origin, env, tmp_path, shared, why):
     shared(str(tmp_path / "remote.git"))
     if why == "no branch":
         git(origin, "checkout", "-q", "--detach")
+    elif why == "it pushes to itself":
+        git(origin, "config", "branch.main.pushRemote", ".")
     else:
         git(origin, "config", "branch.main.pushRemote", "no-push")   # how people switch pushing off
     (origin / "main.py").write_text("print('better')\n")
@@ -585,7 +696,17 @@ def test_close_does_not_push_somewhere_else_instead(origin, env, tmp_path, share
     out = close(origin, env, tmp_path)
 
     assert "better" not in git(tmp_path / "remote.git", "show", "main:main.py")
-    assert ("no-push" if why == "it pushes nowhere" else "no branch") in out.split("not pushed")[1]
+    reason = {"it pushes nowhere": "no-push", "it pushes to itself": "this repo itself", "no branch": "no branch"}[why]
+    assert reason in out.split("not pushed")[1]
+
+
+def test_a_branch_that_follows_another_one_here_still_goes_to_origin(origin, env, tmp_path, shared):
+    remote = shared(str(tmp_path / "remote.git"))
+    git(origin, "checkout", "-q", "-b", "side", "--track", "main")  # its remote is "." too, and nobody chose where it is pushed
+
+    close(origin, env, tmp_path)
+
+    assert "STATE.md" in remote("side")
 
 
 @pytest.mark.parametrize("key, value", [
@@ -669,6 +790,10 @@ def test_close_does_not_push_when_git_cannot_say_what_would_go(origin, env, tmp_
     ("chore: fork my-thing from secret-client", True),
     ("feat: all of it\n\n* chore: close session — my private question", True),   # what squashing the commits leaves behind
     ("chore: close session — checkpoint", False),
+    ("feat: merge secret-client back from its own repo", True),    # what `merge` wrote
+    ("chore: index sessions of merged fork secret-client", True),
+    ("feat: merge feat/secret-client back", True),
+    ("feat: merge the two parsers and give the flag back", False),
 ])
 def test_close_does_not_push_a_message_that_names_a_conversation(origin, env, tmp_path, shared, message, reveals):
     env["VISIBILITY"] = "PUBLIC"
@@ -727,6 +852,98 @@ def test_create_public_refuses_to_take_a_transcript(origin, spec, env, tmp_path)
     assert chat.exists() and not (tmp_path / "dev" / "my-skill").exists()
 
 
+def test_a_skill_does_not_take_a_transcript(origin, spec, env, tmp_path):
+    chat = origin / ".sessions" / "claude" / "chat.md"
+    chat.parent.mkdir(parents=True)
+    chat.write_text("# a chat\n")
+    create = ["create", "--name", "my-skill", "--layout", "skill", "--spec", str(spec), "--file", "tangent",
+              "--file", ".sessions/claude/chat.md", "--visibility", "none", "--no-launch"]
+
+    p = fk(create, cwd=origin, env=env, check=False)                # a merge would take skill/chat.md for work
+
+    assert p.returncode == 1 and "chat.md" in p.stderr
+    assert chat.exists() and (origin / "tangent").exists() and not (tmp_path / "dev" / "my-skill").exists()
+    fk([*create, "--commit-notes"], cwd=origin, env=env)
+    assert (tmp_path / "dev" / "my-skill" / "skill" / "chat.md").exists()
+
+
+@pytest.fixture
+def links(origin):
+    """Links in the tangent: one inside it, and three to a transcript outside it."""
+    chat = origin / ".sessions" / "chat.md"
+    chat.parent.mkdir()
+    chat.write_text("my private question\n")
+    for name, to in {"same.py": "thing.py", "discussion.md": "../.sessions/chat.md", "whole.md": chat, "chats": "../.sessions"}.items():
+        (origin / "tangent" / name).symlink_to(to)
+    return ["chats", "discussion.md", "whole.md"]
+
+
+@pytest.mark.parametrize("layout", ["project", "skill"])
+def test_a_copied_folder_does_not_bring_what_its_links_point_at(origin, spec, env, tmp_path, links, layout):
+    sh(["git", "init", "-q", "--bare", "-b", "main", env["REMOTE"]])
+    (origin / "tangent" / "SKILL.md").write_text("# my skill\n")
+
+    out = fk(["create", "--name", "my-thing", "--spec", str(spec), "--file", "tangent", "--copy", "--layout", layout,
+              "--visibility", "public", "--no-launch"], cwd=origin, env=env).stdout
+
+    folder = tmp_path / "dev" / "my-thing" / ("tangent" if layout == "project" else "skill")
+    assert sorted(p.name for p in folder.iterdir()) == ["SKILL.md", "same.py", "thing.py"]
+    assert os.readlink(folder / "same.py") == "thing.py"
+    assert all(f"tangent/{name}" in out.split("left out")[1] for name in links)
+    assert "private question" not in git(Path(env["REMOTE"]), "log", "-p", "--all")
+
+
+def test_a_worktree_keeps_the_links_its_branch_already_has(origin, spec, env, links):
+    git(origin, "add", "tangent/discussion.md")
+    git(origin, "commit", "-q", "-m", "docs: a link")
+
+    fk(["create", "--name", "feature", "--spec", str(spec), "--file", "tangent", "--copy", "--worktree", "--no-launch"],
+       cwd=origin, env=env)
+
+    wt = origin.parent / "origin--feature"
+    assert os.readlink(wt / "tangent" / "discussion.md") == "../.sessions/chat.md" and not (wt / "tangent" / "chats").is_symlink()
+    assert git(wt, "diff", "--name-status", "main", "--", "tangent") == "A\ttangent/same.py"
+
+
+def test_merging_a_folder_leaves_out_links_that_lead_out_of_it(origin, env, tmp_path, links):
+    folder = tmp_path / "plain"
+    shutil.copytree(origin / "tangent", folder, symlinks=True)
+    (folder / "discussion.md").unlink()
+    (folder / "discussion.md").symlink_to("../origin/.sessions/chat.md")
+    (folder / ".git").mkdir()                                       # not a repo, and not to be taken for one later
+
+    out = fk(["merge", "--from", str(folder)], cwd=origin, env=env).stdout
+
+    assert git(origin, "ls-files", "plain").splitlines() == ["plain/same.py", "plain/thing.py"]
+    assert "discussion.md" in out.split("left out")[1] and "private question" not in git(origin, "log", "-p")
+
+
+@pytest.fixture
+def private_repo_that_is_public(env, tmp_path, public):
+    """Git settings that send a push for testorg/private to the public repo."""
+    settings = tmp_path / "gitconfig"
+    settings.write_text(f'[url "{PUBLIC}"]\n\tinsteadOf = git@github.com:testorg/private.git\n')
+    env["GIT_CONFIG_GLOBAL"] = str(settings)
+    return public
+
+
+def test_create_private_pushes_the_notes(origin, spec, env, tmp_path):
+    sh(["git", "init", "-q", "--bare", "-b", "main", env["REMOTE"]])
+
+    out = fk(["create", "--name", "private", "--spec", str(spec), "--visibility", "private", "--no-launch"],
+             cwd=origin, env=env).stdout
+
+    assert "FORK.md" in git(Path(env["REMOTE"]), "ls-tree", "--name-only", "main") and "pushed main to origin" in out
+    assert git(tmp_path / "dev" / "private", "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/main"
+
+
+def test_create_checks_where_the_first_push_goes(origin, spec, env, private_repo_that_is_public):
+    out = fk(["create", "--name", "private", "--spec", str(spec), "--visibility", "private", "--no-launch"],
+             cwd=origin, env=env).stdout
+
+    assert refs(private_repo_that_is_public) == [] and "FORK.md" in out.split("not pushed")[1]
+
+
 def test_forking_out_of_a_public_repo_does_not_name_the_new_project(origin, spec, env, tmp_path, shared):
     env["VISIBILITY"] = "PUBLIC"
     shared()
@@ -756,6 +973,7 @@ def test_a_worktree_fork_of_a_public_repo_keeps_its_notes_and_brings_them_back(o
     assert "feature state" in (kept / "STATE.md").read_text() and "Provenance" in (kept / "FORK.md").read_text()
     assert list(kept.glob("claude/*.md")) and ".sessions/forks/feature" in out
     assert not wt.exists() and (origin / "feature.py").exists()
+    assert git(origin, "log", "-1", "--format=%s") == "feat: bring a fork back"
     close(origin, env, tmp_path)
     assert remote() == ["feature.py", "main.py", "tangent/thing.py"]
 
@@ -807,6 +1025,48 @@ def test_removing_a_worktree_keeps_every_note_and_names_what_goes(origin, spec, 
     assert "an earlier fork" in earlier.read_text() and "Provenance" in (kept / "FORK.md").read_text()
     assert "a project inside it" in (kept / "tangent" / ".sessions" / "STATE.md").read_text()
     assert not wt.exists() and "tangent/local.db" in out and "main.db" not in out
+
+
+def test_two_notes_for_one_place_in_the_archive_are_both_kept(origin, spec, env, shared):
+    (origin / ".sessions").mkdir()
+    (origin / ".sessions" / "STATE.md").write_text("# published by mistake\n")
+    git(origin, "add", ".sessions")
+    git(origin, "commit", "-q", "-m", "docs: state")
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    (wt / ".sessions" / "STATE.md").write_text("# edited here\n")
+    (wt / "STATE.md").write_text("# and written there\n")
+
+    fk(["merge", "--from", str(wt)], cwd=origin, env=env)
+
+    kept = origin / ".sessions" / "forks" / "feature"
+    assert sorted(p.read_text() for p in kept.glob("STATE*.md")) == ["# and written there\n", "# edited here\n"]
+
+
+def test_ignored_files_that_differ_or_lie_in_ignored_folders_are_named(origin, spec, env):
+    (origin / ".git" / "info").mkdir(exist_ok=True)
+    (origin / ".git" / "info" / "exclude").write_text("*.db\ndata/\nshortcut\nvendored/\n")
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    for root in (origin, wt):
+        (root / "data").mkdir()
+        (root / "data" / "both.txt").write_text("the same\n")
+        (root / "same.db").write_text("the same")
+        (root / "longer.db").write_text("x" * (1 if root == origin else 2))
+        (root / "edited.db").write_text("old" if root == origin else "new")      # as long, and as old
+        os.utime(root / "edited.db", (1, 1))
+        (root / "shortcut").symlink_to("nowhere" if root == origin else "elsewhere")
+    for n in range(20):
+        (wt / "data" / f"only-{n:02}.txt").write_text("x")
+    sh(["git", "init", "-q", str(wt / "vendored" / "repo")])
+
+    out = fk(["merge", "--from", str(wt)], cwd=origin, env=env).stdout
+
+    named = next(l for l in out.splitlines() if "ignored files" in l).split("no copy of: ")[1]
+    assert named.startswith("edited.db, longer.db, shortcut, data/only-00.txt") and named.endswith(" and 12 more")
+    assert "same.db" not in named and "both.txt" not in named and named.count(",") == 11
 
 
 def test_an_edited_note_that_is_already_public_does_not_block_a_merge(origin, spec, env, shared):
@@ -869,6 +1129,42 @@ def test_merging_a_repo_fork_into_a_public_repo_leaves_its_notes_behind(origin, 
     assert "my-thing/notes.md" in remote()
     assert "Provenance" in (origin / ".sessions" / "forks" / "my-thing" / "FORK.md").read_text()
     assert "without its history" in out
+
+
+@pytest.mark.parametrize("fork", ["repo", "worktree"])
+def test_merge_does_not_commit_a_note_that_was_already_staged(origin, spec, env, tmp_path, shared, fork):
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+    fk(["create", "--name", "my-thing", "--spec", str(spec), *(["--worktree"] if fork == "worktree" else []), "--no-launch"],
+       cwd=origin, env=env)
+    folder = tmp_path / "dev" / "my-thing" if fork == "repo" else origin.parent / "origin--my-thing"
+    (origin / "STATE.md").write_text("# private\n")
+    git(origin, "add", "STATE.md")
+
+    p = fk(["merge", "--from", str(folder)], cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and "STATE.md" in p.stderr and "git restore --staged" in p.stderr
+    assert git(origin, "log", "--format=%s") == "init" and folder.exists()
+
+
+@pytest.mark.parametrize("notes_in_its_history", [True, False])
+def test_merging_into_a_public_repo_does_not_name_the_project(origin, spec, env, tmp_path, shared, notes_in_its_history):
+    env["VISIBILITY"] = "PUBLIC"
+    remote = shared()
+    fork = tmp_path / "dev" / "secret-client"
+    if notes_in_its_history:
+        fk(["create", "--name", "secret-client", "--spec", str(spec), "--visibility", "none", "--no-launch"], cwd=origin, env=env)
+    else:
+        sh(["git", "init", "-q", "-b", "main", str(fork)])
+        (fork / "widget.py").write_text("x = 1\n")
+        git(fork, "add", "-A")
+        git(fork, "commit", "-q", "-m", "feat: widget")
+
+    fk(["merge", "--from", str(fork), "--dest", "packages/widget"], cwd=origin, env=env)
+    out = close(origin, env, tmp_path)
+
+    assert [p for p in remote() if p.startswith("packages/widget/")] and "not pushed" not in out
+    assert "secret-client" not in git(tmp_path / "remote.git", "log", "--format=%B")
 
 
 def test_a_fork_copied_without_its_history_brings_only_what_git_tracks(origin, spec, env, tmp_path, shared):
@@ -994,6 +1290,31 @@ def test_backup_says_whether_the_push_worked(store, env, tmp_path):
     assert commits(store) == 2                                      # still saved on this computer
     (folder / "hooks" / "pre-receive").unlink()
     assert "pushed to" in sh([sys.executable, str(BACKUP)], env=env).stdout and refs(folder) == ["main"]
+
+
+def test_backup_checks_where_the_first_push_goes(store, env, private_repo_that_is_public):
+    env["SESSION_BACKUP_REPO"] = "testorg/private"
+
+    p = sh([sys.executable, str(BACKUP), "--create-remote"], env=env, check=False)
+
+    assert p.returncode != 0 and "public" in p.stderr and refs(private_repo_that_is_public) == []
+
+
+def test_backup_makes_a_private_repo_and_pushes_to_it(store, env):
+    sh(["git", "init", "-q", "--bare", "-b", "main", env["REMOTE"]])
+    env["SESSION_BACKUP_REPO"] = "testorg/private"
+
+    out = sh([sys.executable, str(BACKUP), "--create-remote"], env=env).stdout
+
+    assert "created PRIVATE repo" in out and refs(Path(env["REMOTE"])) == ["main"]
+
+
+def test_backup_does_not_print_a_password(store, env):
+    git(store, "remote", "add", "origin", "https://me:hunter2@git.example.org/thing.git")
+
+    out = sh([sys.executable, str(BACKUP), "--status"], env=env).stdout
+
+    assert "https://git.example.org/thing.git" in out and "hunter2" not in out
 
 
 # ------------------------------------------------------------------ merge ---
