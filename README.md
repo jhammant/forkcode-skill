@@ -19,7 +19,7 @@ Four Claude Code skills and one dependency-free Python script:
 | `/forkcode` | Move the tangent into its own directory, git repo or worktree, GitHub repo if wanted, with a `FORK.md` handoff and the birth transcript. Opens a new Claude / Codex / Kimi session on it. |
 | `/forkcodex` | The same fork, but the new window is Codex: sandboxed to the fork's directory, on a quota pool of its own. Adds the judgement Codex needs — when to hand work over, a handoff self-contained enough for an agent that cannot see the conversation, and an explicit reasoning effort. |
 | `/closecode` | Wrap this window up: `STATE.md`, transcript exported into `.sessions/`, ideas drafted into [weave](https://github.com/jhammant/weave), commit, push, session archived, tab closed. `/closecode all` shows what every open window is doing. |
-| `/mergecode` | Fold a fork back into its origin, keeping git history (`git subtree`) and its conversations. Worktree forks merge as branches. |
+| `/mergecode` | Fold a fork back into its origin with its git history (`git subtree`) and its conversations. Worktree forks merge as branches. Into a repo others can read, only the work goes. |
 
 ```mermaid
 flowchart LR
@@ -65,6 +65,7 @@ forkcode close --state STATE.md                    # ...and close this tab
 forkcode merge --from ~/dev/my-thing
 forkcode here                                      # what was being done in this directory + resume commands
 forkcode sessions list|export|render               # the repo's transcripts
+forkcode readers                                   # who can read this repo, and so whether its notes go into git
 forkcode overview                                  # open windows, recent forks and closes
 forkcode list
 forkcode config set agent codex
@@ -96,7 +97,7 @@ session in that directory, so "carry on" is a complete first message.
 
 ## Conversations as code assets
 
-Every fork and close exports the transcript into the repo:
+Every fork and close exports the transcript into `.sessions/`, and commits it when the repo is private:
 
 ```text
 .sessions/
@@ -123,9 +124,62 @@ What gets removed on export, in order:
   case-insensitive. Private repo names, people, clients. Replaced with `[PRIVATE]`.
 
 That is a net, not a guarantee: a transcript is everything the agent saw, including
-tool output. `/closecode` asks before committing transcripts to a public repo. Grep
-the export for your own name before pushing; `--sessions none` or a `.sessions/` line in
-`.gitignore` keeps them local.
+tool output. So it is only committed to a repo nobody else can read.
+
+### Repos other people can read
+
+Before notes go into git, forkcode finds out who can read each remote. It asks `gh` about
+GitHub and `glab` about GitLab. A remote that is a folder on your computer counts as private.
+An address can't show whether a server is yours alone or your team's, so list the ones that
+only you can read:
+
+```bash
+git config --global --add forkcode.privateHosts my-server
+```
+
+Give the `hostname` that `ssh -G` prints. An alias from `~/.ssh/config` doesn't count, because it
+can lead somewhere else for another user or port.
+
+If any remote is public, open to your whole organisation or can't be checked:
+
+- `FORK.md`, `STATE.md`, the carried conventions and the transcripts stay on your computer in
+  `.sessions/`. Git ignores new files there through `.git/info/exclude`, so the repo's own files
+  don't change. That does nothing for a session file git already tracks: it stays in the repo, and
+  `close` leaves your changes to it uncommitted. `forkcode here` still reads them.
+- `create --visibility public` starts the README with the project's name and nothing else, and
+  refuses a note given with `--file`. So does `--layout skill`, whoever can read it.
+- `close` commits changes to files git already tracks, except notes. It lists new files instead of
+  adding them.
+- `close` asks the remote what it already has. It doesn't push new commits that hold notes, even
+  if a later commit deleted them, or that have a message in which forkcode named a conversation
+  or another project.
+- `merge` leaves the fork's notes out, and the fork's name out of its commit message. If the fork's
+  commits hold any notes, a worktree fork comes back as one commit and a separate repo is copied in
+  without its history. It refuses while a note is staged in the origin, or staged in the worktree in
+  another version than the one on disk.
+- `merge` of a separate repo also leaves out a `README.md` that repeats a line of the handoff (older
+  versions wrote the first one there) and links that lead out of the fork. It names what it left out.
+- `create` refuses to take the handoff itself along: a `--spec` file that lies in a folder you give. In a
+  worktree it may be there if the last commit has it with the same content.
+- `create` refuses to move a folder with links that lead out of it, or that have a full path, because
+  git would commit those paths. So does `--layout skill`, whoever can read it.
+
+forkcode can't check a server when git has an ssh command of its own (`core.sshCommand`,
+`GIT_SSH_COMMAND`), unless the address is a GitHub or GitLab one, or when `insteadOf` settings
+change an address twice.
+
+`close` only ever pushes the branch you are on: no tags and no other branches. It goes to the
+branch of the same name, even when `push.default` is `upstream`, unless a push refspec you have set
+sends it elsewhere.
+
+`--commit-notes` commits notes anyway, and is remembered for that repo (`git config
+forkcode.commitNotes true`). If you make a private repo public later, its old notes are still in
+its history. Notes a repo already publishes stay there until you take them out with
+`git rm --cached`, and even then its history keeps them.
+
+forkcode knows a note by its name (`FORK.md`, `STATE.md`, anything in `.sessions/`) or by the
+lines it writes into one. If you copy a note into a file with another name, that file is work
+like any other.
 
 ## Worktree or new repo?
 
@@ -135,8 +189,16 @@ other's files. The forked paths are removed from the origin branch until the mer
 so the origin session cannot keep editing them by accident. `forkcode merge` brings
 them back with a `--no-ff` merge, taking the fork's version of those paths, and files
 the fork's `FORK.md` and `STATE.md` under `.sessions/forks/<name>/` so the origin's
-own notes are never overwritten. Use it for a sub-feature of the same product. Use a
-new repo when the thing is independently useful or will be published.
+own notes are never overwritten. It refuses when a file that git doesn't track in the origin is
+where the fork's version would be written.
+
+The worktree's folder and branch are then removed. If the folder has files the origin has no equal
+copy of, such as a local database that git ignores, the folder stays where it is. `merge` names them
+(a dozen at most, and a count) and prints the command that removes the folder. Folders that tools
+fill again by themselves, such as `node_modules`, `.venv` and `__pycache__`, don't count. `merge --dry-run`
+says beforehand what happens to the folder and the branch. Use a worktree for a
+sub-feature of the same product. Use a new repo when the thing is independently useful or
+will be published.
 
 ## Config
 
@@ -158,6 +220,9 @@ Every fork, close and merge is appended to `~/.config/forkcode/events.jsonl`.
 ```bash
 python3 -m pytest tests/
 ```
+
+They run in temporary folders without your git settings, and with stand-ins for `gh`, `glab`,
+`ssh`, `bt` and `claude-sessions`.
 
 ## License
 

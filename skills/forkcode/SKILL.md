@@ -33,8 +33,8 @@ $FORKCODE inspect
 
 Lists untracked and modified files (or recently touched ones outside git). Pick the
 ones that belong to the tangent. Leave anything the original project needs. Files
-are moved by default (the origin gets a `chore: fork …` commit removing tracked
-ones); `--copy` leaves the originals.
+are moved by default (the origin gets a commit removing tracked ones); `--copy`
+leaves the originals.
 
 ## 3. Ask the questions (one AskUserQuestion, all at once)
 
@@ -107,10 +107,19 @@ Claude transcript (secrets scrubbed) into `.sessions/`, commits, creates and pus
 GitHub repo, symlinks skills into `~/.claude/skills/`, opens a new terminal window
 running the agent with an opening prompt that reads `FORK.md`.
 
+In a new public project, or a worktree of a repo others can read, `FORK.md`, `STATE.md`, the
+carried conventions and the transcript are not committed. They stay in `.sessions/`, which git
+ignores, and the opening prompt points there. A public project and `--layout skill` refuse
+notes given with `--file`. `--copy` leaves out links that lead out of the folder you copy, and
+lists them. Without `--copy`, a public project, a skill, or a worktree of a repo others can read
+refuses a folder with such links. The first push goes through the same check as `close`: if it prints `not pushed`,
+pass the reason on. No README gets text from the handoff: write a real one from the code.
+
 ## 6. Report and carry on
 
 Tell the user: where it went, the repo URL, that the new window is open, and that
 `.sessions/` holds the birth transcript. Then return to the original work in this
 window. The companion skills are `/closecode` (wrap a window up) and `/mergecode`
-(fold a fork back in). `forkcode here` in any directory shows what was being done
+(fold a fork back in; a worktree's folder stays if it has files the origin has no equal copy
+of). `forkcode here` in any directory shows what was being done
 there; `forkcode install-hook` makes every new session start with that.

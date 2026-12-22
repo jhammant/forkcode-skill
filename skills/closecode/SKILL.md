@@ -60,12 +60,19 @@ design idea (0–3, be picky) as a catalog idea the way the `/weave` command doe
 The transcript is exported into `.sessions/` (raw `.jsonl` plus a readable `.md`,
 common secret shapes redacted).
 
-**Never commit transcripts to a public repo. This is not a question to ask.**
-Check `gh repo view --json visibility`; if the repo is PUBLIC, add `.sessions/`
-to `.gitignore` (committing the .gitignore line, not the transcripts) and export
-locally. Redaction catches common secret shapes, not everything a session says —
-unreleased drafts, third-party names, internal reasoning — and a public repo is
-forever. Private or local repos: export and commit by default.
+**Notes and transcripts never go into a repo others can read. This is not a question
+to ask, and `close` enforces it.** It checks every remote. Unless all of them are
+private, `STATE.md` and the transcript stay on this computer in `.sessions/`, which git
+ignores, and the `notes:` line says why. If it can't tell who can read the repo, pass on what
+it says would settle that. Adding a host to `forkcode.privateHosts` is for the user to do:
+only they know who else can read that server. Redaction catches common secret shapes, not
+everything a session says (unreleased drafts, third-party names, internal reasoning),
+and a public repo is forever. So don't add them by hand, and use `--commit-notes` only
+if the user asks for it. Private or local repos: export and commit by default.
+
+In a repo others can read, or that it can't check, `close` also leaves new files alone and
+lists them. Before you close, read the ones that belong in the repo and commit them by name.
+In a private or local repo it commits new files too.
 
 `--sessions all` also exports every earlier Claude and Codex session for this repo.
 
@@ -78,7 +85,8 @@ a private store instead of the project repo:
 ```
 
 It syncs `~/.claude/projects` into a private git repo, scrubbing secrets on the
-way. Run it as part of every close; report what it pushed.
+way. It refuses if others can read that repo, by the same rule as `close`, and it fails if
+the push does. Run it as part of every close, and report what it said.
 
 ### 4. Close
 
@@ -98,5 +106,9 @@ command the script printed, and the repo URL. Then, as the very last action:
 $FORKCODE close-window          # closes this tab 2s later
 ```
 
-Flags: `--no-push`, `--sessions current|all|none`, `--dry-run`. Outside a git repo
+If it prints `git: not pushed`, put the reason in the final message. When commits hold notes,
+or a message that names a conversation, what to do is the user's call. Don't rewrite history,
+push by hand or use `--commit-notes` without asking.
+
+Flags: `--no-push`, `--sessions current|all|none`, `--commit-notes`, `--dry-run`. Outside a git repo
 nothing can be kept, so say so and only archive the session.

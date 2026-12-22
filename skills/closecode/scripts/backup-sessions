@@ -6,6 +6,7 @@ one machine (~/.claude/projects). That is fine until the machine is gone.
 
 They must never go into a project repo that is public, so they go somewhere of
 their own: a private GitHub repo, one commit per run, restorable with a clone.
+Each run first checks that nobody else can read that repo, and stops if they can.
 
     backup-sessions                 # sync, commit, push
     backup-sessions --status        # what would be sent, and how big
@@ -53,12 +54,17 @@ PATTERNS = [
 ]
 
 
+def no_login(text: str) -> str:
+    """The text without the user:password@ of any address in it."""
+    return re.sub(r"://[^/\s]*@", "://", text)
+
+
 def run(cmd, cwd=None, check=True, quiet=False):
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     if check and r.returncode:
         if not quiet:
-            sys.stderr.write(r.stderr or r.stdout)
-        raise SystemExit(f"failed: {' '.join(cmd)}")
+            sys.stderr.write(no_login(r.stderr or r.stdout))
+        raise SystemExit(no_login(f"failed: {' '.join(cmd)}"))
     return r
 
 
@@ -121,6 +127,14 @@ def ensure_repo() -> str | None:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def refuse_if_others_can_read_it():
+    """Stop unless the store's remote is private. The rule is forkcode's, so there is only one."""
+    forkcode = Path(__file__).resolve().parents[2] / "forkcode" / "scripts" / "forkcode"
+    r = run([sys.executable, str(forkcode), "readers", str(STORE)], check=False)
+    if r.returncode:
+        raise SystemExit(f"not backed up: transcripts only go to a repo nobody else can read.\n{r.stdout}{r.stderr}".rstrip())
+
+
 def status(which: set[str]):
     tot = files = 0
     for agent, root in sources(which):
@@ -132,7 +146,7 @@ def status(which: set[str]):
           f"  (~{tot/1e7:.0f} MB gzipped)")
     remote = ensure_repo()
     print(f"\n  store : {STORE}")
-    print(f"  remote: {remote or '(none yet — run backup-sessions to create it)'}")
+    print(f"  remote: {no_login(remote or '(none yet — run backup-sessions to create it)')}")
     if (STORE / ".git").exists():
         r = run(["git", "log", "-1", "--format=%h %ad %s", "--date=short"],
                 cwd=STORE, check=False, quiet=True)
@@ -223,6 +237,7 @@ def main():
         return reinstall(a.src, a.project, a.force)
 
     remote = ensure_repo()
+    refuse_if_others_can_read_it()
     new, skipped, red = sync(which)
     print(f"synced {new:,} transcripts ({skipped:,} unchanged), {red:,} secrets redacted")
 
@@ -236,16 +251,19 @@ def main():
 
     if not remote and a.create_remote:
         run(["gh", "repo", "create", REPO_NAME, "--private", "--source", str(STORE),
-             "--remote", "origin", "--push"])
-        print(f"created PRIVATE repo {REPO_NAME} and pushed")
-        return
+             "--remote", "origin"])
+        print(f"created PRIVATE repo {REPO_NAME}")
+        remote = ensure_repo()
+        refuse_if_others_can_read_it()      # git's settings may send a push somewhere else
     if not remote:
         print(f"\n  No remote yet. This stays on this machine until you add one:")
         print(f"    backup-sessions --create-remote     # creates PRIVATE {REPO_NAME}")
         return
     if not a.no_push:
-        run(["git", "push", "-q", "origin", "HEAD"], cwd=STORE, check=False)
-        print(f"pushed to {remote}")
+        r = run(["git", "push", "-q", "origin", "HEAD"], cwd=STORE, check=False)
+        if r.returncode:
+            raise SystemExit(f"push failed, so this backup is only on this computer, in {STORE}:\n{no_login(r.stderr.strip())}")
+        print(f"pushed to {no_login(remote)}")
 
 
 if __name__ == "__main__":
