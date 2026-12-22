@@ -1057,6 +1057,15 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         print("\nnothing untracked, modified or recent — a spec-only fork (no --file) may be what you want")
 
 
+def committed_as_it_is(root: Path, path: Path) -> bool:
+    """Whether the last commit holds this file with the content on disk. Git's status can be told to look away."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    given = path.resolve()
+    name = next((p for p in git_paths(root, "ls-tree", "-r", "--name-only", "HEAD") if (root / p).exists() and (root / p).samefile(given)), "")
+    return bool(name) and git(root, "rev-parse", f"HEAD:{name}").strip() == git(root, "hash-object", f"--path={name}", "--", str(given)).strip()
+
+
 def _spelled(path) -> str:
     """A name as a Mac compares it: without regard to case, or to how an accent is stored."""
     return unicodedata.normalize("NFC", str(path)).casefold()
@@ -1203,9 +1212,8 @@ def cmd_create(args: argparse.Namespace) -> None:
         die(f"--file {some(refused)}: notes don't go into a public project or a skill. Leave them out, or use --commit-notes")
     # The handoff that --spec names is a note, whatever it is called. A worktree has one already that is committed as it is.
     source = Path(_spelled(Path(args.spec).expanduser().resolve())) if args.spec else None
-    as_it_is = set(git_paths(origin_root, "ls-files")) - set(uncommitted(origin_root, True)) if branch else set()
-    if source and (closed or not private) and any(f == source or f in source.parents for f in (Path(_spelled(f)) for f in files)) and (
-            source not in [Path(_spelled(origin_root / p)) for p in as_it_is]):
+    if source and (closed or not private) and any(f == source or f in source.parents for f in (Path(_spelled(f)) for f in files)) and not (
+            branch and committed_as_it_is(origin_root, Path(args.spec).expanduser())):
         die(f"--spec {args.spec}: it lies in what --file takes along, and there it would be committed. Move it somewhere else "
             "first, or use --commit-notes")
     notes = target if private else target / SESSIONS_DIRNAME

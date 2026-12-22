@@ -159,7 +159,8 @@ If any remote is public, open to your whole organisation or can't be checked:
   another version than the one on disk.
 - `merge` of a separate repo also leaves out a `README.md` that repeats a line of the handoff (older
   versions wrote the first one there) and links that lead out of the fork. It names what it left out.
-- `create` refuses to take the handoff itself along: a `--spec` file that lies in a folder you give.
+- `create` refuses to take the handoff itself along: a `--spec` file that lies in a folder you give. In a
+  worktree it may be there if the last commit has it with the same content.
 - `create` refuses to move a folder with links that lead out of it, or that have a full path, because
   git would commit those paths. So does `--layout skill`, whoever can read it.
 

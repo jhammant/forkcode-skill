@@ -299,7 +299,7 @@ def test_the_handoff_does_not_come_along_under_its_own_name(origin, env, tmp_pat
         assert p.returncode == 0 and (tmp_path / "dev" / "widget" / "tangent" / "handoff.md").exists()
 
 
-@pytest.mark.parametrize("plan", ["committed", "edited since", "staged since", "only staged"])
+@pytest.mark.parametrize("plan", ["committed", "edited since", "staged since", "only staged", "edited since, --skip-worktree", "edited since, --assume-unchanged"])
 @pytest.mark.parametrize("how", [[], ["--copy"]])
 def test_a_handoff_the_repo_already_has_can_start_a_worktree(origin, env, tmp_path, shared, how, plan):
     env["VISIBILITY"] = "PUBLIC"
@@ -307,6 +307,8 @@ def test_a_handoff_the_repo_already_has_can_start_a_worktree(origin, env, tmp_pa
     git(origin, "add", "tangent/plan.md")
     if plan != "only staged":
         git(origin, "commit", "-q", "-m", "docs: plan")
+    if "--" in plan:
+        git(origin, "update-index", plan.split(", ")[1], "tangent/plan.md")   # git status no longer names the edit
     if "since" in plan:
         (origin / "tangent" / "plan.md").write_text("# the plan\n\nBecause of Secret Client.\n")
     if plan == "staged since":
