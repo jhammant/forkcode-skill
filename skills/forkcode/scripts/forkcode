@@ -288,11 +288,11 @@ def url_visibility(root: Path, url: str, private_hosts: set[str]) -> str:
             return "private" if Path(urllib.parse.unquote(path)).exists() else "unknown"
     except (ValueError, OSError):
         return "unknown"
-    real = host
+    real = "" if "ssh" in scheme and host not in ASK_ABOUT else host      # until ssh says where it leads
     to = f"{user}@{host}" if user else host
     if "ssh" in scheme and not to.startswith("-"):                     # it may be an alias in ~/.ssh/config, for this user or port
         said = ask("ssh", "-G", *(["-p", str(port)] if port else []), to)
-        real = next((l.split()[1].lower() for l in said.splitlines() if l.startswith("hostname ")), host)
+        real = next((l.split()[1].lower() for l in said.splitlines() if l.startswith("hostname ")), real)
     if "ssh" in scheme and not {host, real} <= set(ASK_ABOUT) and own_ssh_command(root):
         return "unknown"
     if real not in ASK_ABOUT:
@@ -1201,6 +1201,12 @@ def cmd_create(args: argparse.Namespace) -> None:
     refused = [f for f in given if is_note(f, on_disk(origin_root))] if closed else []
     if refused:
         die(f"--file {some(refused)}: notes don't go into a public project or a skill. Leave them out, or use --commit-notes")
+    # The handoff that --spec names is a note, whatever it is called. In a worktree one that is committed is there already.
+    source = Path(args.spec).expanduser().resolve() if args.spec else None
+    if source and (closed or not private) and any(source == f or f in source.parents for f in files) and not (
+            branch and str(source.relative_to(origin_root)) in git_paths(origin_root, "ls-files")):
+        die(f"--spec {args.spec}: it lies in what --file takes along, and there it would be committed. Move it somewhere else "
+            "first, or use --commit-notes")
     notes = target if private else target / SESSIONS_DIRNAME
     # Moving one file onto another would lose it.
     lands = [Path(_spelled(f"skill/{f.name}" if layout == "skill" else g)) for f, g in zip(files, given)]
@@ -1322,7 +1328,7 @@ def cmd_create(args: argparse.Namespace) -> None:
             f"# {args.name} — current state\n\n"
             "_Living note. FORK.md says why this exists and what was true when it split; "
             "this says where it has got to. Update it as you go, and `forkcode close --state "
-            "STATE.md` folds it into the wrap-up._\n\n"
+            f"{(notes / 'STATE.md').relative_to(target)}` folds it into the wrap-up._\n\n"
             "## Now\n\nJust forked. Nothing done yet beyond what FORK.md records.\n\n"
             "## Done\n\n_(append as you go: what changed, what was verified, what the test run said)_\n\n"
             "## Next\n\nSee **Next steps** in FORK.md.\n\n"
@@ -1496,6 +1502,10 @@ def cmd_close(args: argparse.Namespace) -> None:
         if args.commit_notes:
             run(["git", "config", "forkcode.commitNotes", "true"], cwd=root)
         private, seen = may_commit_notes(root)
+        apart = [] if private else [p for p in _staged_apart(root) if is_note(p, in_git(root, ":0"))]
+        if apart:
+            die(f"{some(apart)}: the staged version is not the one on disk, and it would be lost, because notes stay out of git "
+                "here. Copy it out with `git show :FILE`, then `git add` or `git restore` the file")
         notes = root if private else root / SESSIONS_DIRNAME
         ignore_notes(root, not private)
         if not private:
@@ -1631,19 +1641,19 @@ def _without(root: Path, tip: str, base: str, paths: list[str]) -> str:
     return git(root, "commit-tree", tree, "-p", tip, "-m", "chore: leave the fork's notes out of the merge").strip()
 
 
-def _private_work(src: Path) -> dict[str, str]:
+def _private_work(src: Path, notes: list[str]) -> dict[str, str]:
     """Files a fork tracks as work that would still tell others something private, and why. `create` used to put the
-    first line of the handoff in the README."""
+    first line of the handoff in the README. `notes` are those in its commits, also of forks merged into it."""
     def lines(text: str) -> list[str]:
         return [l.strip("# \t") for l in text.splitlines() if re.search(r"\w", l)]
 
-    paths, found = [f"{SESSIONS_DIRNAME}/FORK.md", "FORK.md"], {}
+    paths, found = {f"{SESSIONS_DIRNAME}/FORK.md", "FORK.md", *(p for p in notes if Path(p).name == "FORK.md")}, {}
     log = git(src, "log", "-p", "--root", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--format=", "HEAD", "--", *paths)
     handoff = {*lines("\n".join(l[1:] for l in log.split("\n"))), *(l for p in paths for l in lines(on_disk(src)(p)))}
     for path in git_paths(src, "ls-files"):
         if _leads_out(src / path, src):
             found[path] = "git would commit the path that this link points at"
-        elif path.lower() == "readme.md":
+        elif Path(path).name.lower() == "readme.md":
             text = in_git(src, ":0")(path)
             if handoff & set(lines(text)[1 if text.lstrip().startswith("#") else 0:]):      # its title may be there
                 found[path] = "it repeats a line of the handoff in FORK.md"
@@ -1679,7 +1689,7 @@ def _merge_worktree(root: Path, src: Path, branch: str, private: bool, seen: dic
     ignored |= {e[2:] for e in git_paths(src, "ls-files", "-v") if (e[0].islower() or e[0] == "S") and (src / e[2:]).exists()}
     only = sorted((p for p in ignored if not _same_file(src / p, root / p)), key=lambda p: (p.count("/"), p))
     behind = "ahead" in git(root, "for-each-ref", "--format=%(upstream:track)", ref)
-    keep = ("its commits hold the notes" if told else "the worktree is" if only else
+    keep = ("its commits hold the notes" if told else "the worktree still uses it" if only else
             "the remote branch it follows doesn't have all its commits" if behind else "")
     if told:
         print(f"git:      it comes back as one commit without its notes: its own commits hold {some(told, 6)}, "
@@ -1807,7 +1817,7 @@ def cmd_merge(args: argparse.Namespace) -> None:
         die(f"{src} is not a git repo of its own, so nothing says which of its files are meant for others, and "
             f"{WHY_NOT[worst(seen.values())]}. Run `git init` there and commit what should come back")
     told = told_by(src, "HEAD", []) if is_repo and not private else []
-    kept = _private_work(src) if is_repo and not private else {}
+    kept = _private_work(src, told) if is_repo and not private else {}
     told += kept
     for path, why in kept.items():
         print(f"files:    left out {path}, because {why}")

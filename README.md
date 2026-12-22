@@ -159,6 +159,7 @@ If any remote is public, open to your whole organisation or can't be checked:
   another version than the one on disk.
 - `merge` of a separate repo also leaves out a `README.md` that repeats a line of the handoff (older
   versions wrote the first one there) and links that lead out of the fork. It names what it left out.
+- `create` refuses to take the handoff itself along: a `--spec` file that lies in a folder you give.
 - `create` refuses to move a folder with links that lead out of it, or that have a full path, because
   git would commit those paths. So does `--layout skill`, whoever can read it.
 
@@ -166,7 +167,8 @@ forkcode can't check a server when git has an ssh command of its own (`core.sshC
 `GIT_SSH_COMMAND`), unless the address is a GitHub or GitLab one, or when `insteadOf` settings
 change an address twice.
 
-`close` only ever pushes the branch you are on: no tags and no other branches.
+`close` only ever pushes the branch you are on, to the branch of the same name even when
+`push.default` is `upstream`: no tags and no other branches.
 
 `--commit-notes` commits notes anyway, and is remembered for that repo (`git config
 forkcode.commitNotes true`). If you make a private repo public later, its old notes are still in

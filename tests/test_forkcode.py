@@ -279,6 +279,51 @@ def test_a_handoff_in_a_folder_that_is_given_is_not_written_over(origin, spec, e
     assert p.returncode == 1 and (origin / ".sessions" / "FORK.md").read_text() == "# an earlier one\n"
 
 
+@pytest.mark.parametrize("how, refused", [
+    (["--visibility", "public"], True), (["--visibility", "public", "--copy"], True), (["--layout", "skill"], True), (["--worktree"], True),
+    (["--visibility", "none"], False), (["--visibility", "public", "--commit-notes"], False)])
+def test_the_handoff_does_not_come_along_under_its_own_name(origin, env, tmp_path, shared, how, refused):
+    env["VISIBILITY"] = "PUBLIC"
+    if "--worktree" in how:
+        shared()
+    (origin / "tangent" / "handoff.md").write_text("# widget, for Secret Client\n")
+    before = git(origin, "status", "--porcelain")
+
+    p = fk(["create", "--name", "widget", "--spec", "tangent/handoff.md", "--file", "tangent", *how, "--no-launch"],
+           cwd=origin, env=env, check=False)
+
+    if refused:
+        assert p.returncode == 1 and "tangent/handoff.md" in p.stderr and git(origin, "status", "--porcelain") == before
+        assert not (tmp_path / "dev" / "widget").exists() and not (tmp_path / "origin--widget").exists()
+    else:
+        assert p.returncode == 0 and (tmp_path / "dev" / "widget" / "tangent" / "handoff.md").exists()
+
+
+def test_a_handoff_the_repo_already_has_can_start_a_worktree(origin, env, tmp_path, shared):
+    env["VISIBILITY"] = "PUBLIC"
+    (origin / "tangent" / "plan.md").write_text("# the plan\n")
+    git(origin, "add", "tangent/plan.md")
+    git(origin, "commit", "-q", "-m", "docs: plan")
+    shared()
+
+    fk(["create", "--name", "widget", "--spec", "tangent/plan.md", "--file", "tangent", "--worktree", "--no-launch"], cwd=origin, env=env)
+
+    assert (tmp_path / "origin--widget" / "tangent" / "plan.md").exists()
+
+
+@pytest.mark.parametrize("on_disk", [None, "# another version\n"])
+def test_close_does_not_lose_a_note_that_is_only_staged(origin, env, tmp_path, shared, on_disk):
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+    (origin / "FORK.md").write_text("# staged\n")
+    git(origin, "add", "-f", "FORK.md")
+    (origin / "FORK.md").write_text(on_disk) if on_disk else (origin / "FORK.md").unlink()
+
+    p = fk(["close", "--keep-open"], cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and "FORK.md" in p.stderr and git(origin, "show", ":FORK.md") == "# staged"
+
+
 @pytest.mark.parametrize("layout, files", [("project", ["Tangent", "tangent/thing.py"]), ("skill", ["tangent/a\u0301.md", "other/\u00c1.md"])])
 def test_names_are_compared_the_way_a_mac_does(origin, spec, env, tmp_path, mac, layout, files):
     (origin / "other").mkdir()
@@ -535,6 +580,19 @@ def test_a_host_you_list_is_private(origin, env, tmp_path, shared, address, list
 def test_ssh_is_asked_about_the_user_and_port_in_the_address(origin, env, tmp_path, shared, address):
     git(origin, "config", "forkcode.privateHosts", "homeserver.lan")    # the same name leads somewhere else for these
     remote = shared(address)
+
+    close(origin, env, tmp_path)
+
+    assert "STATE.md" not in remote()
+
+
+def test_a_host_ssh_says_nothing_about_is_not_private(origin, env, tmp_path, shared):
+    git(origin, "config", "forkcode.privateHosts", "homeserver homeserver.lan")
+    remote = shared("git@homeserver:repos/thing.git")
+    real = tmp_path / "bin" / "ssh"
+    (tmp_path / "bin" / "ssh-real").write_bytes(real.read_bytes())
+    (tmp_path / "bin" / "ssh-real").chmod(0o755)
+    real.write_text(f'#!/bin/sh\n[ "$1" = -G ] && exit 255\nexec {tmp_path / "bin" / "ssh-real"} "$@"\n')
 
     close(origin, env, tmp_path)
 
@@ -1460,6 +1518,27 @@ def test_a_readme_with_the_handoff_in_it_stays_in_the_fork(origin, env, tmp_path
 
     assert [p for p in remote() if p.startswith("widget/")] == ["widget/widget.py"]
     assert "left out README.md" in dry and "left out README.md" in out
+    assert "Secret Client" not in git(tmp_path / "remote.git", "log", "-p")
+
+
+def test_a_readme_of_a_fork_inside_the_fork_stays_too(origin, env, tmp_path, shared):
+    env["VISIBILITY"] = "PUBLIC"
+    remote = shared()
+    fork = tmp_path / "dev" / "widget"
+    sh(["git", "init", "-q", "-b", "main", str(fork)])
+    (fork / "lib" / "part").mkdir(parents=True)
+    (fork / "README.md").write_text("# widget\n\nHow to use it.\n")
+    (fork / "lib" / "part" / "part.py").write_text("x = 1\n")
+    (fork / "lib" / "part" / "README.md").write_text("# part\n\npart — for Secret Client\n")
+    (fork / "lib" / "part" / "FORK.md").write_text("# part — for Secret Client\n")
+    git(fork, "add", "-A")
+    git(fork, "commit", "-q", "-m", "feat: widget")
+
+    out = fk(["merge", "--from", str(fork)], cwd=origin, env=env).stdout
+    close(origin, env, tmp_path)
+
+    assert "left out lib/part/README.md" in out
+    assert [p for p in remote() if p.startswith("widget/")] == ["widget/README.md", "widget/lib/part/part.py"]
     assert "Secret Client" not in git(tmp_path / "remote.git", "log", "-p")
 
 
