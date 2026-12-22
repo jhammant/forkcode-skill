@@ -167,8 +167,9 @@ forkcode can't check a server when git has an ssh command of its own (`core.sshC
 `GIT_SSH_COMMAND`), unless the address is a GitHub or GitLab one, or when `insteadOf` settings
 change an address twice.
 
-`close` only ever pushes the branch you are on, to the branch of the same name even when
-`push.default` is `upstream`: no tags and no other branches.
+`close` only ever pushes the branch you are on: no tags and no other branches. It goes to the
+branch of the same name, even when `push.default` is `upstream`, unless a push refspec you have set
+sends it elsewhere.
 
 `--commit-notes` commits notes anyway, and is remembered for that repo (`git config
 forkcode.commitNotes true`). If you make a private repo public later, its old notes are still in

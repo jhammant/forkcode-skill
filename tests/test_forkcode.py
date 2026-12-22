@@ -299,16 +299,35 @@ def test_the_handoff_does_not_come_along_under_its_own_name(origin, env, tmp_pat
         assert p.returncode == 0 and (tmp_path / "dev" / "widget" / "tangent" / "handoff.md").exists()
 
 
-def test_a_handoff_the_repo_already_has_can_start_a_worktree(origin, env, tmp_path, shared):
+@pytest.mark.parametrize("plan", ["committed", "edited since", "staged since", "only staged"])
+@pytest.mark.parametrize("how", [[], ["--copy"]])
+def test_a_handoff_the_repo_already_has_can_start_a_worktree(origin, env, tmp_path, shared, how, plan):
     env["VISIBILITY"] = "PUBLIC"
     (origin / "tangent" / "plan.md").write_text("# the plan\n")
     git(origin, "add", "tangent/plan.md")
-    git(origin, "commit", "-q", "-m", "docs: plan")
+    if plan != "only staged":
+        git(origin, "commit", "-q", "-m", "docs: plan")
+    if "since" in plan:
+        (origin / "tangent" / "plan.md").write_text("# the plan\n\nBecause of Secret Client.\n")
+    if plan == "staged since":
+        git(origin, "add", "tangent/plan.md")
     shared()
 
-    fk(["create", "--name", "widget", "--spec", "tangent/plan.md", "--file", "tangent", "--worktree", "--no-launch"], cwd=origin, env=env)
+    p = fk(["create", "--name", "widget", "--spec", "tangent/plan.md", "--file", "tangent", "--worktree", *how, "--no-launch"],
+           cwd=origin, env=env, check=False)
 
-    assert (tmp_path / "origin--widget" / "tangent" / "plan.md").exists()
+    assert p.returncode == (0 if plan == "committed" else 1)
+    assert (tmp_path / "origin--widget").exists() is (plan == "committed") and (origin / "tangent" / "plan.md").exists() is (
+        plan != "committed" or how == ["--copy"])
+
+
+def test_the_handoff_is_found_in_any_spelling_of_its_folder(origin, env, tmp_path, mac):
+    (origin / "tangent" / "handoff.md").write_text("# widget, for Secret Client\n")
+
+    p = fk(["create", "--name", "widget", "--spec", "Tangent/Handoff.md", "--file", "tangent", "--visibility", "public", "--no-launch"],
+           cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and (origin / "tangent" / "handoff.md").exists() and not (tmp_path / "dev" / "widget").exists()
 
 
 @pytest.mark.parametrize("on_disk", [None, "# another version\n"])
@@ -1521,7 +1540,8 @@ def test_a_readme_with_the_handoff_in_it_stays_in_the_fork(origin, env, tmp_path
     assert "Secret Client" not in git(tmp_path / "remote.git", "log", "-p")
 
 
-def test_a_readme_of_a_fork_inside_the_fork_stays_too(origin, env, tmp_path, shared):
+@pytest.mark.parametrize("note", ["FORK.md", ".sessions/FORK.md"])
+def test_a_readme_of_a_fork_inside_the_fork_stays_too(origin, env, tmp_path, shared, note):
     env["VISIBILITY"] = "PUBLIC"
     remote = shared()
     fork = tmp_path / "dev" / "widget"
@@ -1530,7 +1550,10 @@ def test_a_readme_of_a_fork_inside_the_fork_stays_too(origin, env, tmp_path, sha
     (fork / "README.md").write_text("# widget\n\nHow to use it.\n")
     (fork / "lib" / "part" / "part.py").write_text("x = 1\n")
     (fork / "lib" / "part" / "README.md").write_text("# part\n\npart — for Secret Client\n")
-    (fork / "lib" / "part" / "FORK.md").write_text("# part — for Secret Client\n")
+    (fork / "lib" / "part" / note).parent.mkdir(exist_ok=True)
+    (fork / "lib" / "part" / note).write_text("# part — for Secret Client\n")
+    (fork / ".git" / "info").mkdir(exist_ok=True)
+    (fork / ".git" / "info" / "exclude").write_text(".sessions/\n")
     git(fork, "add", "-A")
     git(fork, "commit", "-q", "-m", "feat: widget")
 

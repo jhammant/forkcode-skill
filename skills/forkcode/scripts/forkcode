@@ -1201,10 +1201,11 @@ def cmd_create(args: argparse.Namespace) -> None:
     refused = [f for f in given if is_note(f, on_disk(origin_root))] if closed else []
     if refused:
         die(f"--file {some(refused)}: notes don't go into a public project or a skill. Leave them out, or use --commit-notes")
-    # The handoff that --spec names is a note, whatever it is called. In a worktree one that is committed is there already.
-    source = Path(args.spec).expanduser().resolve() if args.spec else None
-    if source and (closed or not private) and any(source == f or f in source.parents for f in files) and not (
-            branch and str(source.relative_to(origin_root)) in git_paths(origin_root, "ls-files")):
+    # The handoff that --spec names is a note, whatever it is called. A worktree has one already that is committed as it is.
+    source = Path(_spelled(Path(args.spec).expanduser().resolve())) if args.spec else None
+    as_it_is = set(git_paths(origin_root, "ls-files")) - set(uncommitted(origin_root, True)) if branch else set()
+    if source and (closed or not private) and any(f == source or f in source.parents for f in (Path(_spelled(f)) for f in files)) and (
+            source not in [Path(_spelled(origin_root / p)) for p in as_it_is]):
         die(f"--spec {args.spec}: it lies in what --file takes along, and there it would be committed. Move it somewhere else "
             "first, or use --commit-notes")
     notes = target if private else target / SESSIONS_DIRNAME
@@ -1647,8 +1648,9 @@ def _private_work(src: Path, notes: list[str]) -> dict[str, str]:
     def lines(text: str) -> list[str]:
         return [l.strip("# \t") for l in text.splitlines() if re.search(r"\w", l)]
 
-    paths, found = {f"{SESSIONS_DIRNAME}/FORK.md", "FORK.md", *(p for p in notes if Path(p).name == "FORK.md")}, {}
-    log = git(src, "log", "-p", "--root", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--format=", "HEAD", "--", *paths)
+    paths, found = {p for p in (*notes, *notes_in(src)) if Path(p).name == "FORK.md"}, {}
+    log = git(src, "log", "-p", "--root", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--format=", "HEAD", "--",
+              "FORK.md", *paths)                                            # never without a path: that would be all of it
     handoff = {*lines("\n".join(l[1:] for l in log.split("\n"))), *(l for p in paths for l in lines(on_disk(src)(p)))}
     for path in git_paths(src, "ls-files"):
         if _leads_out(src / path, src):
