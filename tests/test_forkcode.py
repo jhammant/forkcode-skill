@@ -1,9 +1,11 @@
-"""End-to-end tests for the forkcode script. Everything runs in temp dirs with
-FORKCODE_CONFIG_DIR pointed at a scratch config, and stand-ins for gh, glab, ssh, bt and
-claude-sessions, so nothing touches ~/.config, ~/.claude, GitHub or a real project board.
+"""End-to-end tests for the forkcode script. Everything runs in temp dirs with a scratch
+home and config, stand-ins for gh, glab, ssh, bt and claude-sessions, and none of your git
+settings or hooks. Git may only use local files and the stand-in for ssh. So nothing touches
+~/.config, ~/.claude, GitHub or a real project board.
 Window opening is never exercised (--no-launch / --keep-open)."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -25,10 +27,13 @@ def git(cwd, *args):
 
 
 STAND_INS = {
-    # `gh repo view` answers $VISIBILITY and fails when it is empty; `gh repo create` makes the remote and pushes
+    # `gh repo view` says public or private for a repo with that name, else $VISIBILITY, and fails when that is empty.
+    # `gh repo create` makes the remote and pushes
     "gh": """
         case "$1 $2" in
-          "repo view") [ -n "$VISIBILITY" ] && echo "{\\"visibility\\": \\"$VISIBILITY\\"}" ;;
+          "repo view")
+            case "$3" in */public) v=PUBLIC ;; */private) v=PRIVATE ;; *) v=$VISIBILITY ;; esac
+            [ -n "$v" ] && echo "{\\"visibility\\": \\"$v\\"}" ;;
           "repo create")
             name=$3
             while [ $# -gt 0 ]; do [ "$1" = --source ] && src=$2; shift; done
@@ -36,7 +41,7 @@ STAND_INS = {
           *) exit 1 ;;
         esac""",
     "glab": """[ -n "$VISIBILITY" ] && echo "{\\"visibility\\": \\"$VISIBILITY\\"}" """,
-    # an ssh config with two aliases, and a server whose every repository is $REMOTE
+    # an ssh config with two aliases, and a server that keeps x/public.git in public.git and everything else in $REMOTE
     "ssh": """
         if [ "$1" = -G ]; then
           case "$2" in github-work) echo "hostname github.com" ;; homeserver) echo "hostname homeserver.lan" ;;
@@ -44,19 +49,37 @@ STAND_INS = {
           exit
         fi
         for last; do :; done
-        eval "$(echo "$last" | sed "s#'.*'#'$REMOTE'#")" """,
+        repo=${last#*\\'}; repo=$(dirname "$REMOTE")/$(basename "${repo%\\'}")
+        [ -d "$repo" ] || repo=$REMOTE
+        ${last%% *} "$repo" """,
     "bt": """echo "$*" >> "$CALLS"; echo '{"project": "p", "filed": [], "already_on_board": [], "flagged_dropped": []}'""",
     "claude-sessions": """echo "claude-sessions $*" >> "$CALLS" """,
+    "osascript": "exit 1",      # no terminal to open a window in
 }
 
 
-@pytest.fixture
-def env(tmp_path):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+@pytest.fixture(autouse=True)
+def nothing_of_yours(tmp_path, monkeypatch):
+    """The stand-ins, and none of the git settings, hooks or sign-ins of whoever runs this."""
+    for folder in ("bin", "home", "no-hooks"):
+        (tmp_path / folder).mkdir()
     for name, body in STAND_INS.items():
-        (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
-        (bin_dir / name).chmod(0o755)
+        (tmp_path / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tmp_path / "bin" / name).chmod(0o755)
+    for name in [n for n in os.environ if n.startswith("GIT_")] + ["ITERM_SESSION_ID", "XDG_CONFIG_HOME"]:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in {
+        "HOME": tmp_path / "home", "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}",
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": 1, "GIT_TEMPLATE_DIR": tmp_path / "no-hooks",
+        "GIT_ALLOW_PROTOCOL": "file:ssh", "GIT_SSH": tmp_path / "bin" / "ssh", "GIT_TERMINAL_PROMPT": 0,
+        "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@x",
+        "REMOTE": tmp_path / "remote.git", "VISIBILITY": "", "CALLS": tmp_path / "calls.log",
+    }.items():
+        monkeypatch.setenv(name, str(value))
+
+
+@pytest.fixture
+def env(tmp_path, nothing_of_yours):
     cfg_dir = tmp_path / "cfg"
     cfg_dir.mkdir()
     projects = tmp_path / "claude-projects"
@@ -70,13 +93,7 @@ def env(tmp_path):
         "codex_sessions": str(codex),
         "org": "testorg",
     }))
-    e = dict(os.environ, FORKCODE_CONFIG_DIR=str(cfg_dir), CLAUDE_SETTINGS=str(tmp_path / "settings.json"),
-             GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@x",
-             PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", CALLS=str(tmp_path / "calls.log"),
-             REMOTE=str(tmp_path / "remote.git"), VISIBILITY="")
-    for name in ("ITERM_SESSION_ID", "GIT_SSH", "GIT_SSH_COMMAND"):
-        e.pop(name, None)
-    return e
+    return dict(os.environ, FORKCODE_CONFIG_DIR=str(cfg_dir), CLAUDE_SETTINGS=str(tmp_path / "settings.json"))
 
 
 def fk(args, cwd, env, check=True):
@@ -249,7 +266,7 @@ def test_here_reads_state_and_fork(origin, env):
 
 def test_close_writes_state_exports_commits_pushes(origin, env, tmp_path):
     bare = tmp_path / "remote.git"
-    sh(["git", "init", "-q", "--bare", str(bare)])
+    sh(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
     git(origin, "remote", "add", "origin", str(bare))
     git(origin, "push", "-q", "-u", "origin", "main")
     write_transcript(tmp_path / "claude-projects", origin, "33333333-aaaa-bbbb-cccc-000000000000", "closing job")
@@ -288,6 +305,21 @@ def shared(origin, env, tmp_path):
         sh(["git", "push", "-q", "-u", "origin", "main"], cwd=origin, env=env)
         return lambda branch="main": git(bare, "ls-tree", "-r", "--name-only", branch).splitlines()
     return connect
+
+
+PUBLIC = "git@github.com:testorg/public.git"
+
+
+@pytest.fixture
+def public(tmp_path):
+    """An empty public repo on GitHub, at PUBLIC. Returns the folder that stands in for it."""
+    folder = tmp_path / "public.git"
+    sh(["git", "init", "-q", "--bare", "-b", "main", str(folder)])
+    return folder
+
+
+def refs(folder):
+    return git(folder, "for-each-ref", "--format=%(refname:short)").splitlines()
 
 
 def close(origin, env, tmp_path, *flags, note="# state\n\n## Next steps\n1. ring the client back\n"):
@@ -334,9 +366,14 @@ def test_close_commits_notes_and_new_files_in_a_private_repo(origin, env, tmp_pa
     ("ssh://git@github.com/testorg/thing.git", "PUBLIC", False),
     ("git@gitlab.com:group/sub/thing.git", "private", True),
     ("git@gitlab.com:group/sub/thing.git", "public", False),
-    ("git@homeserver:repos/thing.git", "", True),                   # a machine on your own network
-    ("git@192.168.1.20:repos/thing.git", "", True),
-    ("git@git.example.org:me/thing.git", "", False),                # somewhere it has no way to ask
+    ("ssh://git@ssh.github.com:443/testorg/thing.git", "PRIVATE", True),
+    ("ssh://git@github.com:2222/testorg/thing.git", "PRIVATE", False),
+    ("git@git.example.org:me/thing.git", "PRIVATE", False),         # somewhere it has no way to ask
+    ("git@github.example.org:me/thing.git", "PRIVATE", False),      # not GitHub, whatever its name
+    ("git@homeserver:repos/thing.git", "", False),                  # your own machine, or a server a team shares?
+    ("git@192.168.1.20:repos/thing.git", "", False),
+    ("git@git.corp.internal:team/thing.git", "", False),
+    ("git@[2606:4700:4700::1111]:me/thing.git", "", False),
 ])
 def test_close_asks_whoever_hosts_the_repo(origin, env, tmp_path, shared, address, visibility, committed):
     env["VISIBILITY"] = visibility
@@ -345,6 +382,39 @@ def test_close_asks_whoever_hosts_the_repo(origin, env, tmp_path, shared, addres
     close(origin, env, tmp_path)
 
     assert ("STATE.md" in remote()) is committed
+
+
+@pytest.mark.parametrize("address, listed, committed", [
+    ("git@git.example.org:me/thing.git", "Git.Example.org", True),
+    ("git@homeserver:repos/thing.git", "nas homeserver.lan", True),  # by the name ~/.ssh/config gives it
+    ("git@github.com:testorg/public.git", "github.com", False),      # GitHub is always asked
+])
+def test_a_host_you_list_is_private(origin, env, tmp_path, shared, address, listed, committed):
+    git(origin, "config", "forkcode.privateHosts", listed)
+    remote = shared(address)
+
+    close(origin, env, tmp_path)
+
+    assert ("STATE.md" in remote()) is committed
+
+
+def test_a_lookup_that_fails_once_is_tried_again(origin, env, tmp_path, shared):
+    remote = shared()
+    (tmp_path / "bin" / "gh").write_text(
+        f'#!/bin/sh\n[ -e "{tmp_path}/asked" ] && echo \'{{"visibility": "PRIVATE"}}\' || {{ touch "{tmp_path}/asked"; exit 1; }}\n')
+
+    close(origin, env, tmp_path)
+
+    assert "STATE.md" in remote()
+
+
+def test_a_push_address_that_leads_nowhere_is_not_private(origin, env, tmp_path, shared):
+    shared("git@github.com:testorg/public.git")
+    git(origin, "remote", "set-url", "--push", "origin", "DISABLED")    # how people switch pushing off
+
+    close(origin, env, tmp_path)
+
+    assert git(origin, "ls-files", "STATE.md") == ""
 
 
 def test_one_remote_others_can_read_is_enough(origin, env, tmp_path, shared):
@@ -369,7 +439,68 @@ def test_close_leaves_a_state_file_that_is_already_public_alone(origin, env, tmp
 
     assert git(tmp_path / "remote.git", "show", "main:STATE.md") == "# published on purpose"
     assert "something private" in (origin / "STATE.md").read_text()
-    assert "STATE.md" in out.split("left out")[1]
+    assert "left out STATE.md, because notes stay on this computer" in out      # and it doesn't say to commit it by hand
+
+
+def test_close_pushes_the_removal_of_a_published_note(origin, env, tmp_path, shared):
+    (origin / "STATE.md").write_text("# published by mistake\n")
+    git(origin, "add", "STATE.md")
+    git(origin, "commit", "-q", "-m", "docs: state")
+    env["VISIBILITY"] = "PUBLIC"
+    remote = shared()
+    (origin / "STATE.md").unlink()
+
+    close(origin, env, tmp_path)
+
+    assert remote() == ["main.py", "tangent/thing.py"]
+
+
+def test_files_that_only_sound_like_notes_are_work(origin, env, tmp_path, shared):
+    env["VISIBILITY"] = "PUBLIC"
+    pages = [origin / "docs" / "state.md", origin / "CONVENTIONS.md"]
+    pages[0].parent.mkdir()
+    for page in pages:
+        page.write_text("# How we do it here\n")
+    git(origin, "add", "docs", "CONVENTIONS.md")
+    git(origin, "commit", "-q", "-m", "docs: pages")
+    shared()
+    for page in pages:
+        page.write_text("# How we do it now\n")
+
+    close(origin, env, tmp_path)
+
+    for page in ("docs/state.md", "CONVENTIONS.md"):
+        assert git(tmp_path / "remote.git", "show", f"main:{page}") == "# How we do it now"
+
+
+def test_notes_are_recognised_in_any_spelling(origin, env, tmp_path, shared):
+    env["VISIBILITY"] = "PUBLIC"
+    remote = shared()
+    (origin / ".Sessions").mkdir()
+    (origin / ".Sessions" / "INDEX.md").write_text("| my private question |\n")
+    (origin / "state.md").write_text("# state\n\n---\n_Updated by `forkcode close` on 2026-09-10_\n")
+    git(origin, "add", ".Sessions", "state.md")
+    git(origin, "commit", "-q", "-m", "docs: notes")
+
+    out = close(origin, env, tmp_path)
+
+    assert remote() == ["main.py", "tangent/thing.py"]
+    assert ".Sessions/INDEX.md" in out.split("not pushed")[1] and "state.md" in out.split("not pushed")[1]
+
+
+def test_rules_carried_from_another_project_stay_out(origin, spec, env, tmp_path, public):
+    (origin / "CLAUDE.md").write_text("# rules of a private project\n")
+    fk(["create", "--name", "my-thing", "--spec", str(spec), "--no-sessions", "--visibility", "none", "--no-launch"],
+       cwd=origin, env=env)                                         # on this computer only, so its notes are committed
+    fork = tmp_path / "dev" / "my-thing"
+    git(fork, "remote", "add", "origin", PUBLIC)
+    carried = fork / "CONVENTIONS.md"
+    carried.write_text(carried.read_text() + "and a new rule\n")
+
+    out = close(fork, env, tmp_path)
+
+    assert "and a new rule" not in git(fork, "show", "HEAD:CONVENTIONS.md")
+    assert refs(public) == [] and "CONVENTIONS.md" in out.split("not pushed")[1]
 
 
 def test_close_does_not_commit_notes_that_were_already_staged(origin, env, tmp_path, shared):
@@ -431,6 +562,125 @@ def test_close_still_pushes_a_merge_of_notes_the_remote_already_has(origin, env,
     assert "side.py" in git(tmp_path / "remote.git", "ls-tree", "-r", "--name-only", "side")
 
 
+@pytest.mark.parametrize("setting", ["branch.main.pushRemote", "remote.pushDefault"])
+def test_close_does_not_push_to_an_address_that_is_no_remote(origin, env, tmp_path, shared, public, setting):
+    remote = shared(str(tmp_path / "remote.git"))                   # the only remote is a folder here...
+    git(origin, "config", setting, PUBLIC)                          # ...but this is where git would push
+
+    out = close(origin, env, tmp_path)
+
+    assert refs(public) == [] and "not pushed" in out
+    assert "STATE.md" not in remote() and git(origin, "ls-files", "STATE.md") == ""
+
+
+@pytest.mark.parametrize("why", ["it pushes nowhere", "no branch"])
+def test_close_does_not_push_somewhere_else_instead(origin, env, tmp_path, shared, why):
+    shared(str(tmp_path / "remote.git"))
+    if why == "no branch":
+        git(origin, "checkout", "-q", "--detach")
+    else:
+        git(origin, "config", "branch.main.pushRemote", "no-push")   # how people switch pushing off
+    (origin / "main.py").write_text("print('better')\n")
+
+    out = close(origin, env, tmp_path)
+
+    assert "better" not in git(tmp_path / "remote.git", "show", "main:main.py")
+    assert ("no-push" if why == "it pushes nowhere" else "no branch") in out.split("not pushed")[1]
+
+
+@pytest.mark.parametrize("key, value", [
+    ("remote.origin.push", "refs/heads/*:refs/heads/*"), ("push.default", "matching"), ("push.followTags", "true")])
+def test_close_pushes_the_branch_you_are_on_and_nothing_else(origin, env, tmp_path, shared, key, value):
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+    git(origin, "push", "-q", "origin", "main:side")
+    git(origin, "checkout", "-q", "-b", "side")
+    (origin / "STATE.md").write_text("# private\n")
+    git(origin, "add", "STATE.md")
+    git(origin, "commit", "-q", "-m", "docs: state")
+    git(origin, "checkout", "-q", "main")
+    git(origin, "tag", "-a", "v1", "-m", "ring the client back")
+    git(origin, "config", key, value)
+    (origin / "main.py").write_text("print('better')\n")
+
+    close(origin, env, tmp_path)
+
+    server = tmp_path / "remote.git"
+    assert "better" in git(server, "show", "main:main.py")
+    assert refs(server) == ["main", "side"] and "STATE.md" not in git(server, "ls-tree", "--name-only", "side")
+
+
+def test_close_pushes_to_the_name_the_remote_gives_the_branch(origin, env, tmp_path):
+    folder = tmp_path / "remote.git"                                # one backup repo for many projects, and no origin
+    sh(["git", "init", "-q", "--bare", "-b", "main", str(folder)])
+    git(origin, "remote", "add", "backup", str(folder))
+    git(origin, "config", "remote.backup.push", "refs/heads/*:refs/heads/thing/*")
+    git(origin, "branch", "unfinished")
+
+    close(origin, env, tmp_path)
+
+    assert refs(folder) == ["thing/main"]
+
+
+@pytest.mark.parametrize("now", ["also goes to a public repo", "is a public repo"])
+def test_close_checks_what_the_remote_really_has(origin, env, tmp_path, shared, public, now):
+    shared(str(tmp_path / "remote.git"))
+    close(origin, env, tmp_path)                                    # nobody else can read it, so the notes are pushed
+    if now == "is a public repo":                                   # git still remembers what the old one had
+        git(origin, "remote", "set-url", "origin", PUBLIC)
+    else:
+        for address in (str(tmp_path / "remote.git"), PUBLIC):
+            git(origin, "remote", "set-url", "--add", "--push", "origin", address)
+
+    out = close(origin, env, tmp_path, note="# later\n")
+
+    assert refs(public) == [] and "STATE.md" in out.split("not pushed")[1]
+
+
+def test_close_sees_notes_in_the_first_commit(origin, env, tmp_path, public):
+    (origin / "STATE.md").write_text("# private\n")
+    git(origin, "add", "STATE.md")
+    git(origin, "commit", "-q", "--amend", "-m", "init")
+    git(origin, "config", "log.showRoot", "false")                  # `git log` then lists no files for it
+    git(origin, "remote", "add", "origin", PUBLIC)
+
+    out = close(origin, env, tmp_path)
+
+    assert refs(public) == [] and "STATE.md" in out.split("not pushed")[1]
+
+
+def test_close_does_not_push_when_git_cannot_say_what_would_go(origin, env, tmp_path, shared):
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+    (origin / "main.py").write_text("print('better')\n")
+    (tmp_path / "bin" / "git").write_text(
+        '#!/bin/sh\ncase " $* " in *" log "*|*" rev-list "*) echo "fatal: bad object" >&2; exit 128 ;; esac\n'
+        f'exec {shutil.which("git")} "$@"\n')
+    (tmp_path / "bin" / "git").chmod(0o755)
+
+    out = close(origin, env, tmp_path)
+
+    assert "better" not in git(tmp_path / "remote.git", "show", "main:main.py")
+    assert "bad object" in out.split("not pushed")[1]
+
+
+@pytest.mark.parametrize("message, reveals", [
+    ("chore: close session — my private question", True),           # what `close` and `create` write in a private repo
+    ("chore: fork my-thing from secret-client", True),
+    ("feat: all of it\n\n* chore: close session — my private question", True),   # what squashing the commits leaves behind
+    ("chore: close session — checkpoint", False),
+])
+def test_close_does_not_push_a_message_that_names_a_conversation(origin, env, tmp_path, shared, message, reveals):
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+    git(origin, "commit", "-q", "--allow-empty", "-m", message)
+
+    out = close(origin, env, tmp_path)
+
+    assert ("not pushed" in out) is reveals
+    assert (message in git(tmp_path / "remote.git", "log", "--format=%B")) is not reveals
+
+
 def test_commit_notes_overrides_and_is_remembered(origin, env, tmp_path, shared):
     env["VISIBILITY"] = "PUBLIC"
     remote = shared()
@@ -445,6 +695,7 @@ def test_commit_notes_overrides_and_is_remembered(origin, env, tmp_path, shared)
 def test_create_public_publishes_the_work_and_not_the_notes(origin, spec, env, tmp_path):
     sh(["git", "init", "-q", "--bare", "-b", "main", env["REMOTE"]])
     (origin / "CLAUDE.md").write_text("# rules of a private project\n")
+    (origin / "tangent" / "STATE.md").write_text("# notes that were in the folder\n")
     write_transcript(tmp_path / "claude-projects", origin, "77777777-aaaa-bbbb-cccc-000000000000", "birth")
 
     out = fk(["create", "--name", "my-thing", "--spec", str(spec), "--file", "tangent", "--visibility", "public",
@@ -453,14 +704,38 @@ def test_create_public_publishes_the_work_and_not_the_notes(origin, spec, env, t
     fork = tmp_path / "dev" / "my-thing"
     assert git(Path(env["REMOTE"]), "ls-tree", "-r", "--name-only", "main").splitlines() == [
         ".gitignore", "LICENSE", "README.md", "tangent/thing.py"]
-    assert ".sessions" not in (fork / "README.md").read_text() and "FORK.md" not in (fork / "README.md").read_text()
+    assert (fork / "README.md").read_text() == "# my-thing\n"       # the first line of the handoff is private too
+    assert "left out tangent/STATE.md" in out
     notes = fork / ".sessions"
     assert "Provenance" in (notes / "FORK.md").read_text() and "rules of a private" in (notes / "CONVENTIONS.md").read_text()
     assert (notes / "STATE.md").exists() and (notes / "INDEX.md").exists()
     assert "Read .sessions/FORK.md" in out                          # what the new window is told
-    assert git(fork, "status", "--porcelain") == ""
+    assert git(fork, "status", "--porcelain") == "?? tangent/STATE.md"
     assert "Next steps" not in fk(["here"], cwd=origin, env=env).stdout
     assert "Do the thing" in fk(["here"], cwd=fork, env=env).stdout
+
+
+def test_create_public_refuses_to_take_a_transcript(origin, spec, env, tmp_path):
+    chat = origin / ".sessions" / "claude" / "chat.md"
+    chat.parent.mkdir(parents=True)
+    chat.write_text("# a chat\n")
+
+    p = fk(["create", "--name", "my-skill", "--layout", "skill", "--spec", str(spec), "--file", ".sessions/claude/chat.md",
+            "--visibility", "public", "--no-launch"], cwd=origin, env=env, check=False)   # it would become skill/chat.md
+
+    assert p.returncode == 1 and "chat.md" in p.stderr
+    assert chat.exists() and not (tmp_path / "dev" / "my-skill").exists()
+
+
+def test_forking_out_of_a_public_repo_does_not_name_the_new_project(origin, spec, env, tmp_path, shared):
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+
+    fk(["create", "--name", "secret-client", "--spec", str(spec), "--file", "tangent", "--visibility", "none", "--no-launch"],
+       cwd=origin, env=env)
+
+    assert git(origin, "status", "--porcelain") == "?? notes.md"      # the removal is committed
+    assert "secret-client" not in git(origin, "log", "--format=%B")
 
 
 def test_a_worktree_fork_of_a_public_repo_keeps_its_notes_and_brings_them_back(origin, spec, env, tmp_path, shared):
@@ -485,6 +760,99 @@ def test_a_worktree_fork_of_a_public_repo_keeps_its_notes_and_brings_them_back(o
     assert remote() == ["feature.py", "main.py", "tangent/thing.py"]
 
 
+def test_merging_a_worktree_made_before_the_repo_was_public(origin, spec, env, tmp_path, public):
+    write_transcript(tmp_path / "claude-projects", origin, "cccccccc-aaaa-bbbb-cccc-000000000000", "birth")
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    (wt / "feature.py").write_text("x = 1\n")
+    close(wt, env, tmp_path, "--no-push", note="# feature state\n")
+    assert {"FORK.md", "STATE.md", ".sessions/INDEX.md"} <= set(git(wt, "ls-files").splitlines())   # no remote yet
+    git(origin, "remote", "add", "origin", PUBLIC)
+    git(origin, "tag", "feat/feature")                              # git takes this for the branch, unless told otherwise
+    (origin / ".sessions").mkdir()
+    (origin / ".sessions" / "INDEX.md").write_text("| the origin's own |\n")   # git ignores it, so a plain merge writes over it
+
+    dry = fk(["merge", "--from", str(wt), "--dry-run"], cwd=origin, env=env).stdout
+    out = fk(["merge", "--from", str(wt)], cwd=origin, env=env).stdout
+    close(origin, env, tmp_path)
+
+    assert git(public, "ls-tree", "-r", "--name-only", "main").splitlines() == ["feature.py", "main.py", "tangent/thing.py"]
+    kept = origin / ".sessions" / "forks" / "feature"
+    assert "feature state" in (kept / "STATE.md").read_text() and "Provenance" in (kept / "FORK.md").read_text()
+    assert list(kept.glob("claude/*.md")) and not (origin / "FORK.md").exists() and not wt.exists()
+    assert "the origin's own" in (origin / ".sessions" / "INDEX.md").read_text()
+    assert "one commit" in dry and "one commit" in out
+    assert "feat/feature" in git(origin, "branch") and "git branch -D feat/feature" in out   # its commits aren't thrown away
+
+
+def test_removing_a_worktree_keeps_every_note_and_names_what_goes(origin, spec, env, tmp_path, shared):
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+    earlier = origin / ".sessions" / "forks" / "feature" / "STATE.md"
+    earlier.parent.mkdir(parents=True)
+    earlier.write_text("# an earlier fork of that name\n")
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    (wt / "tangent" / ".sessions").mkdir()
+    (wt / "tangent" / ".sessions" / "STATE.md").write_text("# a project inside it\n")
+    with (origin / ".git" / "info" / "exclude").open("a") as fh:
+        fh.write("*.db\n")
+    (wt / "tangent" / "local.db").write_text("x")
+    (wt / "main.db").write_text("x")
+    (origin / "main.db").write_text("x")
+
+    out = fk(["merge", "--from", str(wt)], cwd=origin, env=env).stdout
+
+    kept = origin / ".sessions" / "forks" / "feature-2"
+    assert "an earlier fork" in earlier.read_text() and "Provenance" in (kept / "FORK.md").read_text()
+    assert "a project inside it" in (kept / "tangent" / ".sessions" / "STATE.md").read_text()
+    assert not wt.exists() and "tangent/local.db" in out and "main.db" not in out
+
+
+def test_an_edited_note_that_is_already_public_does_not_block_a_merge(origin, spec, env, shared):
+    (origin / "STATE.md").write_text("# published by mistake\n")
+    git(origin, "add", "STATE.md")
+    git(origin, "commit", "-q", "-m", "docs: state")
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    (origin / "STATE.md").write_text("# the origin's news\n")
+    (wt / "STATE.md").write_text("# the fork's news\n")
+    (wt / "FORK.md").write_text("# a new one, staged by hand\n")
+    git(wt, "add", "FORK.md")
+
+    fk(["merge", "--from", str(wt)], cwd=origin, env=env)
+
+    assert "the origin's news" in (origin / "STATE.md").read_text() and not wt.exists()
+    assert "the fork's news" in "".join(p.read_text() for p in (origin / ".sessions" / "forks" / "feature").rglob("STATE.md"))
+    assert "news" not in git(origin, "log", "-p", "--format=%B")
+
+
+def test_a_worktree_with_work_in_no_commit_is_left_alone(origin, spec, env):
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    (wt / "draft.py").write_text("x = 1\n")
+    before = git(origin, "log", "--format=%H")
+
+    p = fk(["merge", "--from", str(wt)], cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and "draft.py" in p.stderr
+    assert (wt / "draft.py").exists() and git(origin, "log", "--format=%H") == before
+
+
+def test_a_worktree_fork_made_in_public_comes_back_to_a_repo_that_is_private_now(origin, spec, env, tmp_path, shared):
+    env["VISIBILITY"] = "PUBLIC"
+    remote = shared()
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    env["VISIBILITY"] = "PRIVATE"
+
+    fk(["merge", "--from", str(origin.parent / "origin--feature")], cwd=origin, env=env)
+    close(origin, env, tmp_path)
+
+    assert ".sessions/forks/feature/FORK.md" in remote()
+
+
 def test_merging_a_repo_fork_into_a_public_repo_leaves_its_notes_behind(origin, spec, env, tmp_path, shared):
     env["VISIBILITY"] = "PUBLIC"
     remote = shared()
@@ -503,6 +871,38 @@ def test_merging_a_repo_fork_into_a_public_repo_leaves_its_notes_behind(origin, 
     assert "without its history" in out
 
 
+def test_a_fork_copied_without_its_history_brings_only_what_git_tracks(origin, spec, env, tmp_path, shared):
+    env["VISIBILITY"] = "PUBLIC"
+    remote = shared()
+    fk(["create", "--name", "my-thing", "--spec", str(spec), "--file", "notes.md", "--visibility", "none", "--no-launch"],
+       cwd=origin, env=env)
+    fork = tmp_path / "dev" / "my-thing"
+    (fork / "client-draft.txt").write_text("private\n")
+    (fork / ".git" / "info").mkdir(exist_ok=True)
+    (fork / ".git" / "info" / "exclude").write_text("local.txt\n")
+    (fork / "local.txt").write_text("private\n")
+    sh(["git", "init", "-q", "-b", "main", str(fork / "vendor")])
+    (fork / "vendor" / "inner.py").write_text("private\n")
+
+    out = fk(["merge", "--from", str(fork)], cwd=origin, env=env).stdout
+    close(origin, env, tmp_path)
+
+    assert [p for p in remote() if p.startswith("my-thing/")] == [
+        "my-thing/.gitignore", "my-thing/LICENSE", "my-thing/README.md", "my-thing/notes.md"]
+    assert "client-draft.txt" in out and "vendor" in out             # it says what stayed in the fork
+
+
+def test_a_folder_without_git_is_not_copied_into_a_public_repo(origin, env, tmp_path, shared):
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "plain" / "client-draft.txt").write_text("private\n")
+
+    p = fk(["merge", "--from", str(tmp_path / "plain")], cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and not (origin / "plain").exists()
+
+
 def test_exported_transcripts_are_ignored_in_a_public_repo(origin, env, tmp_path, shared):
     env["VISIBILITY"] = "PUBLIC"
     shared()
@@ -512,6 +912,88 @@ def test_exported_transcripts_are_ignored_in_a_public_repo(origin, env, tmp_path
 
     assert (origin / ".sessions" / "INDEX.md").exists()
     assert ".sessions" not in git(origin, "status", "--porcelain")
+
+
+def test_transcripts_exported_before_the_repo_was_public_are_ignored_too(origin, env, tmp_path, shared):
+    write_transcript(tmp_path / "claude-projects", origin, "dddddddd-aaaa-bbbb-cccc-000000000000", "a chat")
+    fk(["sessions", "export"], cwd=origin, env=env)
+    env["VISIBILITY"] = "PUBLIC"
+    shared()
+
+    out = fk(["sessions", "export"], cwd=origin, env=env).stdout
+
+    assert "nothing new" in out and ".sessions" not in git(origin, "status", "--porcelain")
+
+
+@pytest.mark.parametrize("yours", ["scratch/\n", ".sessions/\n"])
+def test_notes_go_into_git_once_the_repo_is_private(origin, env, tmp_path, shared, yours):
+    env["VISIBILITY"] = "PUBLIC"
+    remote = shared()
+    exclude = origin / ".git" / "info" / "exclude"
+    exclude.parent.mkdir()
+    exclude.write_text(yours)
+    write_transcript(tmp_path / "claude-projects", origin, "eeeeeeee-aaaa-bbbb-cccc-000000000000", "a chat")
+    close(origin, env, tmp_path)
+    env["VISIBILITY"] = "PRIVATE"
+
+    close(origin, env, tmp_path)
+
+    assert exclude.read_text() == yours                             # only forkcode's own line is gone
+    assert (".sessions/INDEX.md" in remote()) is (yours != ".sessions/\n")
+
+
+def test_readers_says_who_can_read_a_repo(origin, env, shared):
+    p = fk(["readers", str(origin)], cwd=origin.parent, env=env, check=False)
+    assert p.returncode == 0 and "no remotes" in p.stdout
+    shared(PUBLIC)
+
+    p = fk(["readers", str(origin)], cwd=origin.parent, env=env, check=False)
+
+    assert p.returncode == 1 and "origin" in p.stdout and "public" in p.stdout
+
+
+# ----------------------------------------------------------------- backup ---
+
+BACKUP = SCRIPT.parents[2] / "closecode" / "scripts" / "backup-sessions"
+
+
+@pytest.fixture
+def store(tmp_path, env):
+    """Where backups go, after a first one with no remote. There is another transcript to back up."""
+    projects = tmp_path / "home" / ".claude" / "projects"
+    write_transcript(projects, tmp_path / "a", "11111111-aaaa-bbbb-cccc-000000000000", "first")
+    sh([sys.executable, str(BACKUP)], env=env)
+    write_transcript(projects, tmp_path / "a", "22222222-aaaa-bbbb-cccc-000000000000", "second")
+    return tmp_path / "home" / ".claude" / "session-backup"
+
+
+def commits(folder):
+    return len(git(folder, "log", "--format=%h").splitlines())
+
+
+def test_backup_refuses_a_store_others_can_read(store, env, public):
+    git(store, "remote", "add", "origin", PUBLIC)
+
+    p = sh([sys.executable, str(BACKUP)], env=env, check=False)
+
+    assert p.returncode != 0 and "public" in p.stderr
+    assert refs(public) == [] and commits(store) == 1
+
+
+def test_backup_says_whether_the_push_worked(store, env, tmp_path):
+    folder = tmp_path / "remote.git"
+    sh(["git", "init", "-q", "--bare", "-b", "main", str(folder)])
+    git(store, "remote", "add", "origin", str(folder))
+    (folder / "hooks").mkdir()
+    (folder / "hooks" / "pre-receive").write_text("#!/bin/sh\necho no room left >&2\nexit 1\n")
+    (folder / "hooks" / "pre-receive").chmod(0o755)
+
+    p = sh([sys.executable, str(BACKUP)], env=env, check=False)
+
+    assert p.returncode != 0 and "no room left" in p.stderr and "pushed to" not in p.stdout
+    assert commits(store) == 2                                      # still saved on this computer
+    (folder / "hooks" / "pre-receive").unlink()
+    assert "pushed to" in sh([sys.executable, str(BACKUP)], env=env).stdout and refs(folder) == ["main"]
 
 
 # ------------------------------------------------------------------ merge ---
@@ -546,6 +1028,35 @@ def test_merge_worktree(origin, spec, env, tmp_path):
     assert git(origin, "log", "-1", "--format=%s") == "feat: merge feat/feature back"
     assert not wt.exists()
     assert "feat/feature" not in git(origin, "branch")
+
+
+def test_file_names_with_spaces_and_accents_go_out_and_come_back(origin, spec, env):
+    page = origin / "docs" / "client notés.md"
+    page.parent.mkdir()
+    page.write_text("# page\n")
+    git(origin, "add", "docs")
+    git(origin, "commit", "-q", "-m", "docs: page")
+
+    fk(["create", "--name", "feature", "--spec", str(spec), "--file", "docs/client notés.md", "--worktree", "--no-launch"],
+       cwd=origin, env=env)
+    assert git(origin, "status", "--porcelain") == "?? notes.md" and not page.exists()
+    fk(["merge", "--from", str(origin.parent / "origin--feature")], cwd=origin, env=env)
+
+    assert page.read_text() == "# page\n" and git(origin, "status", "--porcelain") == "?? notes.md"
+
+
+def test_merge_that_git_refuses_is_not_called_merged(origin, spec, env):
+    fk(["create", "--name", "feature", "--spec", str(spec), "--worktree", "--no-launch"], cwd=origin, env=env)
+    wt = origin.parent / "origin--feature"
+    (wt / "feature.py").write_text("x = 1\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-q", "-m", "feat: feature")
+    (origin / "feature.py").write_text("# not in git yet, and in the way\n")
+
+    p = fk(["merge", "--from", str(wt)], cwd=origin, env=env, check=False)
+
+    assert p.returncode == 1 and "feature.py" in p.stderr and "merged feat/feature" not in p.stdout
+    assert wt.exists() and "in the way" in (origin / "feature.py").read_text()
 
 
 def test_merge_worktree_real_conflict_aborts_cleanly(origin, spec, env, tmp_path):

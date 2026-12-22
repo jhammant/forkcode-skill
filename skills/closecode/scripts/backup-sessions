@@ -6,6 +6,7 @@ one machine (~/.claude/projects). That is fine until the machine is gone.
 
 They must never go into a project repo that is public, so they go somewhere of
 their own: a private GitHub repo, one commit per run, restorable with a clone.
+Each run first checks that nobody else can read that repo, and stops if they can.
 
     backup-sessions                 # sync, commit, push
     backup-sessions --status        # what would be sent, and how big
@@ -121,6 +122,14 @@ def ensure_repo() -> str | None:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def refuse_if_others_can_read_it():
+    """Stop unless the store's remote is private. The rule is forkcode's, so there is only one."""
+    forkcode = Path(__file__).resolve().parents[2] / "forkcode" / "scripts" / "forkcode"
+    r = run([sys.executable, str(forkcode), "readers", str(STORE)], check=False)
+    if r.returncode:
+        raise SystemExit(f"not backed up: transcripts only go to a repo nobody else can read.\n{r.stdout}{r.stderr}".rstrip())
+
+
 def status(which: set[str]):
     tot = files = 0
     for agent, root in sources(which):
@@ -223,6 +232,7 @@ def main():
         return reinstall(a.src, a.project, a.force)
 
     remote = ensure_repo()
+    refuse_if_others_can_read_it()
     new, skipped, red = sync(which)
     print(f"synced {new:,} transcripts ({skipped:,} unchanged), {red:,} secrets redacted")
 
@@ -244,7 +254,9 @@ def main():
         print(f"    backup-sessions --create-remote     # creates PRIVATE {REPO_NAME}")
         return
     if not a.no_push:
-        run(["git", "push", "-q", "origin", "HEAD"], cwd=STORE, check=False)
+        r = run(["git", "push", "-q", "origin", "HEAD"], cwd=STORE, check=False)
+        if r.returncode:
+            raise SystemExit(f"push failed, so this backup is only on this computer, in {STORE}:\n{r.stderr.strip()}")
         print(f"pushed to {remote}")
 
 

@@ -19,8 +19,9 @@ FORKCODE=~/.claude/skills/forkcode/scripts/forkcode
 1. **Find the fork.** `$FORKCODE list` shows every fork with its path. Read the fork's
    `FORK.md` and `STATE.md` (in `.sessions/` if the repo is public) so you can say what
    is coming back and whether it is finished.
-2. **Both sides clean.** Merge refuses if either repo has uncommitted changes. If the
-   fork is dirty, suggest `/closecode` in its window, or commit it here.
+2. **Both sides clean.** Merge refuses if either repo has uncommitted changes, or if a
+   worktree fork has files that are in no commit. If the fork is dirty, suggest
+   `/closecode` in its window, or commit it here.
 3. **Dry run, then confirm the destination.**
 
    ```bash
@@ -32,13 +33,19 @@ FORKCODE=~/.claude/skills/forkcode/scripts/forkcode
    worktree and branch are removed. The paths the fork took with it come back in the
    fork's version, and the fork's `FORK.md`/`STATE.md` are filed under
    `.sessions/forks/<name>/`; the origin keeps its own notes. Any other conflict aborts
-   the merge and tells you to run `git merge` by hand.
+   the merge and prints the command to do it by hand.
+
+   Files git ignores go when the worktree does. The dry run names the ones the origin
+   doesn't have: show them to the user before the real merge.
 
    If others can read the origin, the fork's notes are filed in the same place but not
-   committed, and a repo fork whose history holds notes is copied in without that history.
+   committed. If the fork's commits hold notes, a worktree fork comes back as one commit
+   and its branch stays on this computer (the script prints how to delete it), and a repo
+   fork is copied in without its history.
 4. **Repo forks**: `--archive-repo` archives the GitHub repository afterwards (read-only,
    still visible). Ask before using it. `--copy` merges without history if subtree is
-   unavailable or unwanted.
+   unavailable or unwanted. A copy takes only what git tracks in the fork, and the script
+   lists what stayed behind.
 5. **Tidy the origin.** Mention the merged component in the origin README or docs where
    it belongs, and note the merge in STATE.md if the origin keeps one.
 6. **Report**: what was merged, into which path, whether history was kept, that the fork
